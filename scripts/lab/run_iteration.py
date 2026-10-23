@@ -752,6 +752,20 @@ def main() -> int:
     runtime_env["PS4_AJM_LOG"] = "1"
     audio_dump_path = run_dir / "audio-mix.wav"
     runtime_env["PS4_AUDIO_DUMP"] = str(audio_dump_path)
+    # Keep an allowlisted, reproducible subset of renderer controls with each
+    # run. Do not serialize the full process environment, which may contain
+    # credentials unrelated to this local test.
+    baseline["runtime_configuration"] = {
+        "active_backend_expected": "native-metal",
+        "gcn_translation_opt_in": runtime_env.get("GOW3_GCN", "0") == "1",
+        "gcn_debug": runtime_env.get("GOW3_GCN_DEBUG", "0") == "1",
+        "gcn_probe": runtime_env.get("GOW3_GCN_PROBE", "0"),
+        "stall_watchdog_ms": runtime_env.get("PS4_STALL_WATCHDOG"),
+        "screenshot_every": max(1, args.screenshot_every),
+        "audio_logging": True,
+        "ajm_logging": True,
+        "gpu_capture": True,
+    }
     capture_host_resources(run_dir / "host-resources.txt", "before-runtime")
     runtime_result = run_bounded(
         ["/bin/bash", str(BASE_DIR / "Launch_GOW3.command")], BASE_DIR,
@@ -855,7 +869,10 @@ def main() -> int:
         "visual_authenticity": "UNVERIFIED",
     }
     baseline["first_unsupported_operation"] = gpu["first_unsupported_operation"]
-    baseline["warnings_and_errors"] = [line for line in full_text.splitlines() if re.search(r"warning|error|fatal|unimplemented|unsupported", line, re.I)][:80]
+    baseline["warnings_and_errors"] = [
+        line for line in full_text.splitlines()
+        if re.search(r"\b(?:warn(?:ing)?|error|fatal|unimplemented|unsupported)\b", line, re.I)
+    ][:80]
 
     if runtime_result["status"] == "INTERRUPTED":
         verdict, exit_code = "PARTIAL", 130

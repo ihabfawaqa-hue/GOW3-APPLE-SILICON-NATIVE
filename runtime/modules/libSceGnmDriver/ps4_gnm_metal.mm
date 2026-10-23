@@ -370,6 +370,9 @@ static uint64_t g_draw_trace_sequence = 0;
 static uint64_t g_draw_trace_last_flushed_sequence = 0;
 static uint32_t g_draw_trace_snapshot_count = 0;
 static std::chrono::steady_clock::time_point g_draw_trace_last_flush{};
+static const char *g_gcn_draw_path_status = "not_attempted";
+static char g_gcn_last_fallback_stage[32] = {};
+static char g_gcn_last_fallback_reason[512] = {};
 
 static bool DrawTraceAppendFormat(char *buffer, size_t capacity, size_t *used,
                                   const char *format, ...) {
@@ -392,11 +395,34 @@ static bool DrawTraceAppendDwords(char *buffer, size_t capacity, size_t *used,
     return DrawTraceAppendFormat(buffer, capacity, used, "]");
 }
 
+static bool DrawTraceAppendJsonString(char *buffer, size_t capacity, size_t *used,
+                                      const char *value) {
+    if (!DrawTraceAppendFormat(buffer, capacity, used, "\"")) return false;
+    if (!value) value = "";
+    for (const unsigned char *cursor = (const unsigned char *)value; *cursor; ++cursor) {
+        switch (*cursor) {
+        case '"': if (!DrawTraceAppendFormat(buffer, capacity, used, "\\\"")) return false; break;
+        case '\\': if (!DrawTraceAppendFormat(buffer, capacity, used, "\\\\")) return false; break;
+        case '\n': if (!DrawTraceAppendFormat(buffer, capacity, used, "\\n")) return false; break;
+        case '\r': if (!DrawTraceAppendFormat(buffer, capacity, used, "\\r")) return false; break;
+        case '\t': if (!DrawTraceAppendFormat(buffer, capacity, used, "\\t")) return false; break;
+        default:
+            if (*cursor < 0x20) {
+                if (!DrawTraceAppendFormat(buffer, capacity, used, "\\u%04x", *cursor)) return false;
+            } else if (!DrawTraceAppendFormat(buffer, capacity, used, "%c", *cursor)) {
+                return false;
+            }
+            break;
+        }
+    }
+    return DrawTraceAppendFormat(buffer, capacity, used, "\"");
+}
+
 static bool WriteDrawEventTrace(FILE *file, uint64_t presentation_number) {
     if (!file || g_draw_trace_sequence == 0) return false;
     const uint64_t first_sequence = g_draw_trace_sequence - (uint64_t)std::min<uint64_t>(g_draw_trace_sequence, kDrawTraceCapacity) + 1;
     fprintf(file,
-            "{\"type\":\"trace_header\",\"version\":1,\"mode\":\"last_draws_ring\","
+            "{\"type\":\"trace_header\",\"version\":2,\"mode\":\"last_draws_ring\","
             "\"capacity\":%zu,\"retained\":%zu,\"first_sequence\":%llu,\"last_sequence\":%llu,"
             "\"presentation_number\":%llu}\n",
             kDrawTraceCapacity, (size_t)std::min<uint64_t>(g_draw_trace_sequence, kDrawTraceCapacity),
@@ -512,6 +538,10 @@ static void CaptureDrawEvent(uint64_t submission_id, uint32_t dcb_index,
         !DrawTraceAppendDwords(record, sizeof(record), &used, g_state.vsUserData, 16) ||
         !DrawTraceAppendFormat(record, sizeof(record), &used, ",\"ps_user_data\":") ||
         !DrawTraceAppendDwords(record, sizeof(record), &used, g_state.psUserData, 16) ||
+        !DrawTraceAppendFormat(record, sizeof(record), &used,
+                               ",\"gcn_status\":\"%s\",\"gcn_fallback_stage\":\"%s\",\"gcn_fallback_reason\":",
+                               g_gcn_draw_path_status, g_gcn_last_fallback_stage) ||
+        !DrawTraceAppendJsonString(record, sizeof(record), &used, g_gcn_last_fallback_reason) ||
         !DrawTraceAppendFormat(record, sizeof(record), &used, ",\"payload\":")) return;
     const size_t saved_payload_dwords = std::min<size_t>(payload_dw, 16);
     if (!DrawTraceAppendDwords(record, sizeof(record), &used, payload, saved_payload_dwords) ||
@@ -1892,11 +1922,21 @@ static MTLVertexFormat MapGcnVertexFormat(uint32_t data_format, uint32_t num_for
 // stay visible without flooding the log.
 static bool GcnFallback(const char *stage, const std::string &why) {
     g_gcn_fallback_draws++;
+    g_gcn_draw_path_status = "fallback";
+    snprintf(g_gcn_last_fallback_stage, sizeof(g_gcn_last_fallback_stage), "%s",
+             stage ? stage : "unknown");
+    snprintf(g_gcn_last_fallback_reason, sizeof(g_gcn_last_fallback_reason), "%s",
+             why.c_str());
     static std::unordered_map<std::string, uint64_t> s_reason_counts;
-    const std::string key = std::string(stage) + ": " + why;
+    char shader_pair[80] = {};
+    snprintf(shader_pair, sizeof(shader_pair), "vs=0x%llx ps=0x%llx",
+             (unsigned long long)g_state.vsGpuAddr,
+             (unsigned long long)g_state.psGpuAddr);
+    const std::string key = std::string(shader_pair) + " " + stage + ": " + why;
     const uint64_t count = ++s_reason_counts[key];
     if ((count & (count - 1)) == 0) {
-        fprintf(stderr, "[ps4-gnm-metal] GCN fallback x%llu (%s)\n", (unsigned long long)count, key.c_str());
+        fprintf(stderr, "[ps4-gnm-metal] GCN fallback x%llu %s (%s: %s)\n",
+                (unsigned long long)count, shader_pair, stage, why.c_str());
     }
     return false;
 }
@@ -2033,7 +2073,15 @@ static bool TryBindTranslatedDraw(GuestContext *ctx) {
     g_draw_translated = false;
     g_draw_pso = nil;
     g_last_gcn_input_count = 0;
-    if (!g_gcn_enabled || !ctx || !ctx->mem_base || !g_state.device) return false;
+    g_gcn_last_fallback_stage[0] = '\0';
+    g_gcn_last_fallback_reason[0] = '\0';
+    if (!g_gcn_enabled) {
+        g_gcn_draw_path_status = "disabled";
+        return false;
+    }
+    g_gcn_draw_path_status = "unavailable";
+    if (!ctx || !ctx->mem_base || !g_state.device) return false;
+    g_gcn_draw_path_status = "attempting";
     GcnTranslate::SetGuestMemory(ctx->mem_base, ctx->mem_size);
 
     std::string why;
@@ -2394,6 +2442,7 @@ static bool TryBindTranslatedDraw(GuestContext *ctx) {
 
     g_draw_translated = true;
     g_draw_pso = pso;
+    g_gcn_draw_path_status = "translated";
     g_gcn_translated_draws++;
     static uint32_t s_logs_left = 20;
     if (s_logs_left > 0) {

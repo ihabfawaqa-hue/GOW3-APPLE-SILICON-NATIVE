@@ -23,9 +23,12 @@ def main() -> int:
         events = [
             {"type": "draw_index_2", "sequence": 8, "vs_address": "0x100",
              "ps_address": "0x200", "pipeline_ready": True, "index_count": 30,
+             "gcn_status": "translated", "gcn_fallback_stage": "", "gcn_fallback_reason": "",
              "color_targets": [{"base": "0x300"}]},
             {"type": "draw_index_2", "sequence": 9, "vs_address": "0x100",
              "ps_address": "0x201", "pipeline_ready": False, "index_count": 12,
+             "gcn_status": "fallback", "gcn_fallback_stage": "fragment",
+             "gcn_fallback_reason": "multisampled textures are not translated",
              "color_targets": [{"base": "0x301"}]},
         ]
         header = {"type": "trace_header", "version": 1, "mode": "last_draws_ring",
@@ -39,6 +42,12 @@ def main() -> int:
         assert report["unique_pixel_shader_count"] == 2
         assert report["color_target0_changes"] == 1
         assert report["total_indices"] == 42
+        assert report["gcn_status_counts"] == {"fallback": 1, "translated": 1}
+        assert report["gcn_fallback_count"] == 1
+        assert report["common_gcn_fallbacks"][0] == {
+            "vs": "0x100", "ps": "0x201", "stage": "fragment",
+            "reason": "multisampled textures are not translated", "draws": 1,
+        }
 
         path.write_text("{}\n{}\n", encoding="utf-8")
         try:

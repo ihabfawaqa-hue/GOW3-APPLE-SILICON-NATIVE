@@ -510,7 +510,22 @@ def parse_log_metrics(stdout: str, stderr: str) -> dict[str, object]:
     heuristic_msl_pipelines = len(re.findall(r"Heuristic MSL substitute compiled", text))
     gcn_selected = bool(re.search(r"GCN translated shader path: enabled", text, re.I))
     gcn_draws = len(re.findall(r"\[gcn-debug\] draw VS=", text))
-    gcn_fallback_logs = re.findall(r"\[ps4-gnm-metal\] GCN fallback x(\d+) \(([^)]+)\)", text)
+    gcn_fallback_logs = []
+    fallback_log_pattern = re.compile(
+        r"\[ps4-gnm-metal\] GCN fallback x(\d+)"
+        r"(?: vs=0x([0-9a-fA-F]+) ps=0x([0-9a-fA-F]+))? \((.*)\)\s*$"
+    )
+    for line in text.splitlines():
+        match = fallback_log_pattern.search(line)
+        if not match:
+            continue
+        count, vs_address, ps_address, reason = match.groups()
+        gcn_fallback_logs.append({
+            "reported_occurrence": int(count),
+            "vs_address": f"0x{vs_address.lower()}" if vs_address else None,
+            "ps_address": f"0x{ps_address.lower()}" if ps_address else None,
+            "reason": reason,
+        })
     shader_errors = re.findall(r"(?im)^.*(?:shader|pipeline).*(?:failed|error|unsupported).*$", text)
     unsupported_lines = re.findall(r"(?im)^.*(?:not implemented|unimplemented|unsupported).*$", text)
     unsupported = next((
@@ -542,10 +557,7 @@ def parse_log_metrics(stdout: str, stderr: str) -> dict[str, object]:
         "heuristic_msl_pipeline_log_entries": heuristic_msl_pipelines,
         "gcn_translation_path": "MSL_TRANSLATOR_SELECTED" if gcn_selected else "BUILT_OPT_IN_NOT_SELECTED",
         "gcn_translated_draw_debug_records": gcn_draws,
-        "gcn_fallback_log_records": [
-            {"reported_occurrence": int(count), "reason": reason}
-            for count, reason in gcn_fallback_logs
-        ],
+        "gcn_fallback_log_records": gcn_fallback_logs,
         "shader_pipeline_errors": shader_errors[:20],
         "first_unsupported_operation": unsupported.strip() if unsupported else None,
         "gpu_synchronization_state": "NOT_INSTRUMENTED",

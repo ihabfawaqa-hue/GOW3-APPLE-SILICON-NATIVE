@@ -44,6 +44,28 @@ class ShaderTelemetryTruthTests(unittest.TestCase):
         )
         self.assertIn("shim_sceVideodecQueryResourceInfo", metrics["first_unsupported_operation"])
 
+    def test_gcn_fallback_retains_shader_pair_and_supports_legacy_log(self):
+        metrics = run_iteration.parse_log_metrics(
+            "",
+            "[ps4-gnm-metal] GCN fallback x1 vs=0xbddef000 ps=0xbddeec00 "
+            "(fragment: multisampled textures are not translated)\n"
+            "[ps4-gnm-metal] GCN fallback x2 (fragment: legacy fallback)\n",
+        )
+        self.assertEqual(metrics["gcn_fallback_log_records"], [
+            {
+                "reported_occurrence": 1,
+                "vs_address": "0xbddef000",
+                "ps_address": "0xbddeec00",
+                "reason": "fragment: multisampled textures are not translated",
+            },
+            {
+                "reported_occurrence": 2,
+                "vs_address": None,
+                "ps_address": None,
+                "reason": "fragment: legacy fallback",
+            },
+        ])
+
 
 if __name__ == "__main__":
     unittest.main()

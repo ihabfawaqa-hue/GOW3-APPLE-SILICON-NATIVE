@@ -1,32 +1,40 @@
 # Engineering status
 
-Updated: 2026-10-23. Working branch: `luna/operation-spartan`. The original source tree had no Git metadata; local baseline commit `f786687` was created after excluding the guest image, generated game code, binaries, run captures, and backups. No remote is configured.
+Updated: 2026-10-23. Primary branch: `luna/operation-spartan`. Isolated GPU experiment: `/Users/ihabfawaqa/Downloads/gow3-arm64-gpu-import`, branch `luna/gow3gpu-integration`. No remote is configured. Game assets and run artifacts remain outside Git.
 
 ## Current state
 
 | Area | Status | Evidence |
 |---|---|---|
-| Highest graphics milestone | **G2 user-reported; not automated** | The user reports the Sony and Santa Monica splashes display correctly. Existing captured frames after startup are corrupted. |
-| Active production renderer | **native Metal** | `sceGnmSubmitCommandBuffers` directly calls `ps4_gnm_metal_process_command_buffers`; VideoOut presents through `ps4_gnm_metal_present`. A prior local run logged an Apple M2 Metal device. |
-| GoW3 GPU bridge | **compiled, inactive placeholder** | `gow3gpu_bridge.o` is linked but no runtime source calls `gow3gpu_init`, `gow3gpu_submit_command_buffers`, or `gow3gpu_present`; the bridge forwards back to Metal. |
-| Shader path | **partial, opt-in Metal translation** | Vendored shadPS4 shader recompiler builds into the app; `GOW3_GCN=1` translates selected shaders to MSL and falls back on unsupported draws. This is not the shadPS4 Vulkan video core. |
-| Vulkan backend | **not present / not tested** | The binary has no Vulkan loader dependency. This host has Vulkan headers but no `vulkaninfo`, Vulkan loader, KosmicKrisp, or MoltenVK installation detected. |
-| Build graph | **PASS** | Two consecutive graph generations matched (SHA-256 `7a844db1e8d091d830eba76a6bcf61fb083a8300d8a4430cb5049e80a816066b`). A detached clean worktree compiled and linked all 314 source/build steps, and `file`/`lipo` report arm64. A one-line source edit rebuilt only that C object plus the final link; restoring it restored the original binary. |
-| Test laboratory | **PARTIAL** | Bounded `smoke` completed at its 45-second deadline. It captured 42 internal frames and partial draw/resource snapshots under `~/Library/Application Support/GOW3Lab/runs/run_20261023_120623_074376`. |
-| GoW3 GPU source | **PARTIAL** | Inspected `Sohebdsa/gow3_pc` at `b907d8a9f2324ba5f514fbfe7de803e027c6ca26`; all three requested fixes are in its history and all three pure-CPU regression tests pass as arm64 executables. An exact source snapshot is committed in the isolated `luna/gow3gpu-integration` worktree, not linked to the application. |
-| Upstream GPU configure | **BLOCKED** | Native CMake configure stops at `Could NOT find Vulkan (missing: Vulkan_LIBRARY)`; the host has Vulkan headers but no loader or driver. The pinned project's non-Windows CMake path also requests X11, so macOS build rules need a deliberate adaptation. |
-| Vulkan SDK acquisition | **PARTIAL** | Official LunarG 1.4.363.0 macOS SDK archive downloaded to `/tmp` and matched the published SHA-256. Its installer UI crashes on macOS when advancing from the destination page; no SDK files were installed. |
-| Recognizable post-splash frame | **NOT ACHIEVED** | The latest internal capture is a measured all-black 1920×1080 frame; no capture is accepted as recognizable GoW3 imagery. |
+| Highest graphics milestone | **G2 user-reported; not automated** | User reports the Sony and Santa Monica splashes display correctly. Current bounded internal capture did not verify them and ended on black. No accepted recognizable post-splash frame. |
+| Active production renderer | **native Metal** | `sceGnmSubmitCommandBuffers` routes to `ps4_gnm_metal_process_command_buffers`; VideoOut presents through `ps4_gnm_metal_present`. The shadPS4 GPU remains isolated and has no live GNM caller. |
+| Build graph / ARM64 executable | **PASS** | Source-driven Ninja generation is deterministic; clean and incremental build checks passed; `ps4_app` is Mach-O arm64. |
+| Test laboratory | **PARTIAL** | Bounded smoke runner captured 42 internal frames and partial draw/resource evidence. Artifacts: `~/Library/Application Support/GOW3Lab/runs/run_20261023_120623_074376`. Latest sampled image was black; no visual-authenticity heuristic is used as acceptance. |
+| GoW3 GPU source | **PASS standalone compile; isolated** | Exact candidate source and pinned dependencies compile/link as `/tmp/gow3_gpu_import_cmake/libgow3gpu.dylib`, Mach-O arm64. The three alias/depth/blend regressions pass. Import branch has local, not yet committed, macOS/ARM64 patches. |
+| C ABI registration smoke | **PASS with test-only callbacks** | `gow3gpu_register_kernel` registered 43 symbols; known `sceKernelCreateEqueue` NID resolved; unknown NID returned 0. This is not real host-memory integration and does not call `gow3gpu_init`. |
+| GPU init/teardown lifecycle | **NOT TESTED** | `gow3gpu_init` constructs the presenter through GNM registration; MoltenVK fails required device features. Candidate ABI has no shutdown export and detaches the window thread, whose close handler calls `_Exit(0)`. |
+| Host callback / guest memory bridge | **BLOCKED** | Standalone dylib has 14 undefined `runtime_*` callbacks/globals. The primary runtime does not export this contract. Test-only smoke stubs are explicitly not linked into the game. |
+| Guest virtual-address representation | **BLOCKED** | Primary guest addresses are offsets into an arbitrarily based 512 GiB `mmap` (`mem_base + gaddr`). Imported shadPS4 code directly casts many `VAddr` values to host pointers, including sparse upload reads and texture/buffer/rasterizer paths. A callback-only bridge would dereference invalid host addresses. |
+| GNM import ABI routing | **BLOCKED** | Primary generated imports call `shim_* (GuestContext*)`; imported GPU exposes a scoped-NID resolver returning PS4_SYSV function pointers. No primary call site invokes the resolver or translates between those interfaces. |
+| Vulkan/M2 | **PARTIAL; renderer incompatible** | MoltenVK 1.4.2 on Apple M2 passes diagnostic presentation, push-descriptor compute/storage-image readback, offscreen readback, shared-allocation image alias, and UNORM/sRGB view workloads. Required `robustBufferAccess2` and `nullDescriptor` are absent; strict `vkCreateDevice` returns `VK_ERROR_FEATURE_NOT_PRESENT`. |
+| macOS instance setup | **Local patch builds** | The pinned source as imported fails `vkCreateInstance` on MoltenVK because it omits portability enumeration. The isolated branch now conditionally requests `VK_KHR_portability_enumeration`/flag and enables advertised `VK_KHR_portability_subset`. Device features remain blocked. |
+| KosmicKrisp | **NOT TESTED; unavailable** | No installed driver/SDK found. The checksum-verified LunarG SDK installer crashed in its macOS accessibility bridge before component selection; license flow was not bypassed. |
+| Recognizable post-splash frame | **NOT ACHIEVED** | No captured frame is accepted as recognizable GoW3 output. |
 
 ## Gate summary
 
 | Gate | Status | Next evidence needed |
 |---|---|---|
-| M0 protected baseline and deterministic ARM64 builds | **PASS** | Source-driven graph is byte-stable; isolated clean ARM64 build succeeded; one-source incremental rebuild and restore succeeded; no worktree changes remained. |
-| M1 splash and first-broken-frame regression | **PARTIAL** | The smoke lab runs and captures internally, but this run did not verify the user-reported splashes and ended on black. |
-| M2 standalone GoW3/shadPS4 GPU build | **PARTIAL** | Exact source is committed to isolated integration branch; three upstream pure-CPU GPU-state regression tests pass natively. Full video-core target is blocked at Vulkan loader discovery. |
-| M3 Vulkan feature/workload probe | **BLOCKED** | SDK archive checksum verified, but no loader, KosmicKrisp, or MoltenVK is installed. Upstream CMake confirms the missing Vulkan library. |
-| M4 guest GPU submissions through shadPS4 | **FAIL** | The live call graph currently reaches custom Metal only. |
-| M5–M14 | **NOT TESTED** | Depends on GPU backend integration and correct graphics. |
+| M0 protected baseline and deterministic ARM64 builds | **PASS** | Done: clean build, incremental edit/revert, generator stability, and architecture verification. |
+| M1 splash and first-broken-frame regression | **PARTIAL** | Internal capture exists; automate logo/screen verification and retain the first subsequent bad submission. |
+| M2 standalone native GoW3/shadPS4 GPU build | **PASS** | Full CMake target compiled and linked arm64; source lifecycle remains a separate untested integration need. |
+| M3 host Vulkan feature/workload probe | **PARTIAL** | MoltenVK diagnostic workloads pass, but required robustness features fail. Test KosmicKrisp when available and investigate a host-side standards-correct workaround only if it preserves renderer semantics. |
+| M4 real guest GPU submissions through shadPS4 | **FAIL** | Active GNM call graph still goes to Metal. Imported resolver returns PS4_SYSV functions, while generated app imports use `GuestContext*` shims; no adapter/call site exists. |
+| M5 guest memory, page faults, EOP and event queues | **BLOCKED** | Guest addresses are offset-based in the runtime but directly dereferenced as host pointers in imported GPU code. The imported 14-symbol host callback contract is also unresolved; memory translation, invalidation, and completion cannot yet be tested end to end. |
+| M6 shader/texture validation | **NOT TESTED** | No real game GPU capture has traversed the imported renderer. |
+| M7 deterministic GPU replay | **NOT TESTED** | No complete guest workload capture/replay exists. |
+| M8–M9 geometry, texture and multipass correctness | **NOT TESTED** | Requires real GPU submission and replay evidence. |
+| M10 repeatable recognizable post-splash imagery | **FAIL** | No recognizable image verified. |
+| M11–M14 audio/video, menu/input, gameplay and sustained performance | **NOT TESTED** | Follow graphics correctness and successful runtime integration. |
 
-Overall: **PARTIAL**. No graphics gate above G2 has been passed by build activity, draw counts, or CPU-side unit tests alone. The smoke run's backend was native Metal, not the GoW3 GPU.
+Overall: **PARTIAL**. A native standalone GPU library and host feature evidence are meaningful progress, but production rendering remains Metal and game correctness is not achieved.

@@ -207,6 +207,20 @@ static void test_h264_decode(const char *bitstream_path) {
   assert(cb > 50 && cb < 150);
   assert(cr > 150);
 
+  input.access_unit_size = 0;
+  picture.is_valid = 1;
+  memcpy(guest_memory + input_addr, &input, sizeof(input));
+  memcpy(guest_memory + picture_addr, &picture, sizeof(picture));
+  memset(&ctx, 0, sizeof(ctx));
+  ctx.rdi = control_addr;
+  ctx.rsi = input_addr;
+  ctx.rdx = framebuffer_info_addr;
+  ctx.rcx = picture_addr;
+  shim_sceVideodecDecode(&ctx);
+  assert((int32_t)ctx.rax == (int32_t)0x80C10009U);
+  memcpy(&picture, guest_memory + picture_addr, sizeof(picture));
+  assert(picture.is_valid == 0);
+
   memset(&ctx, 0, sizeof(ctx));
   ctx.rdi = control_addr;
   shim_sceVideodecDeleteDecoder(&ctx);

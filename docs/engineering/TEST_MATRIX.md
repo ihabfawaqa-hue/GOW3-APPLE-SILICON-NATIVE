@@ -31,7 +31,9 @@ Updated: 2026-10-23. Status values are evidence-based; **NOT TESTED** is not a p
 | M6 | Captured shader SPIRV-Cross and Metal compilation | **PASS, narrow** | The same run emitted MSL and `xcrun -sdk macosx metal -std=macos-metal2.3` compiled both stages to AIR. No shader was executed and no image output was compared. |
 | M6 | Texture descriptor/decode/upload/sample correctness | **NOT TESTED** | The capture is not replayed; guest descriptor interpretation, detiling, host binding, cache versions, and sampled results remain unverified. |
 | M7 | Deterministic GPU replay | **NOT TESTED** | Current utility decodes synthetic PM4 packet structure only. |
-| M8–M9 | Correct geometry, textures, multipass composition | **NOT TESTED** | No validated guest GPU replay or trusted image comparison. |
+| M8 | Captured DCB/index/vertex descriptor input audit | **PASS, narrow** | `python3 scripts/lab/analyze_capture_geometry.py <gpu-captures> --output <local-report>` validates capture hashes, selected `DRAW_INDEX_2` address/count, preceding `VGT_INDEX_OFFSET`, exact Liverpool buffer descriptor fields, index ranges, and float3 finiteness. On `run_20261023_131135_972782`, base vertex is 0, 2,424 indices reference 512 of 862 records, and all positions are finite. Report is saved with local captures. This does not execute the shader. |
+| M8 | Vertex-shader output, clip-space, viewport and rasterization | **NOT TESTED** | No execution of the captured vertex program or validated output positions; the game renderer remains on the experimental Metal path. |
+| M8–M9 | Texture sample and multipass composition | **NOT TESTED** | No validated texture replay, attachment transition sequence, or complete render pass. |
 | M10 | Recognizable post-splash image | **FAIL** | Latest bounded run capture is an all-black frame; no recognizable image is verified. |
 | M11–M14 | Audio/video, input, gameplay, performance | **NOT TESTED** | Must follow graphics correctness. |
 

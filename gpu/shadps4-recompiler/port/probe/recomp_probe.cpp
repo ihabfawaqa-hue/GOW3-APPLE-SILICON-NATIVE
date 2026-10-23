@@ -12,6 +12,7 @@
 #include <fstream>
 #include <iterator>
 #include <span>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -71,7 +72,7 @@ const void* GuestToHost(u64 guest_addr) {
 
 namespace {
 
-void Translate(const char* name, Shader::HwStage hw_stage, Shader::SwStage sw_stage,
+bool Translate(const char* name, Shader::HwStage hw_stage, Shader::SwStage sw_stage,
                const std::vector<u8>& code_bytes, const std::array<u32, 16>& user_data,
                const std::string& out_dir) {
     const std::span<const u32> code{reinterpret_cast<const u32*>(code_bytes.data()),
@@ -113,6 +114,111 @@ void Translate(const char* name, Shader::HwStage hw_stage, Shader::SwStage sw_st
                 name, code.size(), program.blocks.size(), info.buffers.size(),
                 info.images.size(), info.samplers.size(), info.uses_dma,
                 static_cast<unsigned>(info.readconst_types), info.has_fetch_shader);
+    for (size_t index = 0; index < info.buffers.size(); ++index) {
+        const auto& resource = info.buffers[index];
+        const auto sharp = resource.GetSharp(info);
+        std::printf("[probe] %s buffer[%zu]: type=%u guest=%d addr=0x%llx stride=%u "
+                    "records=%u size=%u format=%u number=%u\n",
+                    name, index, static_cast<unsigned>(resource.buffer_type),
+                    resource.IsSpecial() ? 0 : 1,
+                    static_cast<unsigned long long>(sharp.base_address),
+                    static_cast<unsigned>(sharp.GetStride()),
+                    static_cast<unsigned>(sharp.num_records),
+                    static_cast<unsigned>(sharp.GetSize()),
+                    static_cast<unsigned>(sharp.data_format),
+                    static_cast<unsigned>(sharp.num_format));
+    }
+    bool resource_dependencies_match = false;
+    if (hw_stage == Shader::HwStage::Vertex) {
+        std::array<bool, 4> matched_slots{};
+        std::array<int, 4> shader_bindings{};
+        shader_bindings.fill(-1);
+        size_t guest_resource_count = 0;
+        size_t matched_resource_count = 0;
+        std::vector<AmdGpu::Buffer> guest_resources;
+        for (const auto& resource : info.buffers) {
+            if (resource.IsSpecial()) continue;
+            ++guest_resource_count;
+            const auto sharp = resource.GetSharp(info);
+            guest_resources.push_back(sharp);
+            for (const auto& captured : CaptureInputs::kVsBufferResources) {
+                if (captured.address == sharp.base_address && captured.stride == sharp.GetStride() &&
+                    captured.records == sharp.num_records &&
+                    captured.data_format == sharp.data_format &&
+                    captured.number_format == sharp.num_format &&
+                    captured.saved_bytes == captured.requested_bytes &&
+                    !matched_slots[captured.slot]) {
+                    matched_slots[captured.slot] = true;
+                    shader_bindings[captured.slot] = static_cast<int>(guest_resource_count - 1);
+                    ++matched_resource_count;
+                    std::printf("[probe] VS guest resource at 0x%llx matches capture slot %u "
+                                "(%llu/%llu bytes)\n",
+                                static_cast<unsigned long long>(sharp.base_address), captured.slot,
+                                static_cast<unsigned long long>(captured.saved_bytes),
+                                static_cast<unsigned long long>(captured.requested_bytes));
+                    break;
+                }
+            }
+        }
+
+        resource_dependencies_match = !CaptureInputs::kVsBufferResources.empty() &&
+            guest_resource_count == CaptureInputs::kVsBufferResources.size() &&
+            matched_resource_count == CaptureInputs::kVsBufferResources.size();
+        std::ostringstream resource_report;
+        resource_report << "{\n  \"status\": \""
+                        << (resource_dependencies_match ? "PASS" :
+                            (CaptureInputs::kVsBufferResources.empty() ? "NOT_CAPTURED" : "FAIL"))
+                        << "\",\n  \"capture_resource_count\": "
+                        << CaptureInputs::kVsBufferResources.size()
+                        << ",\n  \"recompiler_guest_resource_count\": " << guest_resource_count
+                        << ",\n  \"matched_count\": " << matched_resource_count
+                        << ",\n  \"resources\": [\n";
+        for (size_t i = 0; i < CaptureInputs::kVsBufferResources.size(); ++i) {
+            const auto& captured = CaptureInputs::kVsBufferResources[i];
+            resource_report << "    {\"slot\": " << captured.slot
+                            << ", \"guest_address\": \"0x" << std::hex << captured.address
+                            << std::dec << "\", \"stride\": " << captured.stride
+                            << ", \"records\": " << captured.records
+                            << ", \"data_format\": " << captured.data_format
+                            << ", \"number_format\": " << captured.number_format
+                            << ", \"requested_bytes\": " << captured.requested_bytes
+                            << ", \"saved_bytes\": " << captured.saved_bytes
+                            << ", \"shader_binding\": " << shader_bindings[captured.slot]
+                            << ", \"complete\": "
+                            << (captured.saved_bytes == captured.requested_bytes ? "true" : "false")
+                            << ", \"recompiler_match\": "
+                            << (matched_slots[captured.slot] ? "true" : "false") << "}"
+                            << (i + 1 == CaptureInputs::kVsBufferResources.size() ? "\n" : ",\n");
+        }
+        resource_report << "  ],\n  \"recompiler_resources\": [\n";
+        for (size_t i = 0; i < guest_resources.size(); ++i) {
+            const auto& sharp = guest_resources[i];
+            resource_report << "    {\"guest_address\": \"0x" << std::hex
+                            << static_cast<unsigned long long>(sharp.base_address) << std::dec
+                            << "\", \"stride\": " << static_cast<unsigned>(sharp.GetStride())
+                            << ", \"records\": " << static_cast<unsigned>(sharp.num_records)
+                            << ", \"data_format\": " << static_cast<unsigned>(sharp.data_format)
+                            << ", \"number_format\": " << static_cast<unsigned>(sharp.num_format)
+                            << ", \"shader_binding\": " << i
+                            << "}"
+                            << (i + 1 == guest_resources.size() ? "\n" : ",\n");
+        }
+        resource_report << "  ]\n}\n";
+        const std::string report = resource_report.str();
+        WriteFile(out_dir + "/resource_validation.json", report.data(), report.size());
+
+        if (!CaptureInputs::kVsBufferResources.empty() && !resource_dependencies_match) {
+            std::fprintf(stderr,
+                         "[probe] VS resource dependency mismatch: recompiler=%zu capture=%zu matched=%zu\n",
+                         guest_resource_count, CaptureInputs::kVsBufferResources.size(),
+                         matched_resource_count);
+            return false;
+        } else if (resource_dependencies_match) {
+            std::printf("[probe] VS guest resource descriptors and captured byte ranges match\n");
+        } else {
+            std::fprintf(stderr, "[probe] VS resources were not present in capture manifest\n");
+        }
+    }
 
     Shader::Backend::Bindings binding{};
     const std::vector<u32> spirv =
@@ -130,6 +236,7 @@ void Translate(const char* name, Shader::HwStage hw_stage, Shader::SwStage sw_st
     const std::string metal_path = out_dir + "/" + name + ".metal";
     WriteFile(metal_path, metal.data(), metal.size());
     std::printf("[probe] %s: MSL %zu bytes -> %s\n", name, metal.size(), metal_path.c_str());
+    return true;
 }
 
 } // namespace
@@ -150,9 +257,11 @@ int main(int argc, char** argv) {
     g_regions.push_back({CaptureInputs::kDescriptorAddr,
                          ReadFile(capture + "/draw_largest_vertex_descriptors.bin")});
 
-    Translate("vs", Shader::HwStage::Vertex, Shader::SwStage::Vertex, vs_code,
-              CaptureInputs::kVsUserData, out_dir);
-    Translate("ps", Shader::HwStage::Fragment, Shader::SwStage::Fragment, ps_code,
-              CaptureInputs::kPsUserData, out_dir);
+    if (!Translate("vs", Shader::HwStage::Vertex, Shader::SwStage::Vertex, vs_code,
+                   CaptureInputs::kVsUserData, out_dir) ||
+        !Translate("ps", Shader::HwStage::Fragment, Shader::SwStage::Fragment, ps_code,
+                   CaptureInputs::kPsUserData, out_dir)) {
+        return 1;
+    }
     return 0;
 }

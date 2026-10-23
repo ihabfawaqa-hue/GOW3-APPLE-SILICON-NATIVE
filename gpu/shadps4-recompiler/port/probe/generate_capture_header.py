@@ -88,6 +88,9 @@ def generate(capture: Path, output: Path) -> None:
         "vs_user_data": user_data(manifest, "vs_user_data"),
         "ps_user_data": user_data(manifest, "ps_user_data"),
     }
+    resources = manifest.get("vs_buffer_resources", [])
+    if not isinstance(resources, list):
+        fail("vs_buffer_resources must be an array")
     verify_blob(capture, blob_manifest, "draw_largest_vs.bin", shaders.get("vs_saved_bytes"))
     verify_blob(capture, blob_manifest, "draw_largest_ps.bin", shaders.get("ps_saved_bytes"))
     verify_blob(capture, blob_manifest, "draw_largest_fetch.bin", fetch.get("saved_bytes"))
@@ -96,6 +99,70 @@ def generate(capture: Path, output: Path) -> None:
     for filename in ("draw_largest_vs.bin", "draw_largest_ps.bin"):
         if (capture / filename).stat().st_size % 4:
             fail(f"{filename} size is not DWORD aligned")
+
+    decoded_resources: list[dict[str, int | str]] = []
+    seen_slots: set[int] = set()
+    for resource in resources:
+        if not isinstance(resource, dict):
+            fail("vs_buffer_resources entries must be objects")
+        slot = resource.get("slot")
+        if not isinstance(slot, int) or slot < 0 or slot > 3 or slot in seen_slots:
+            fail(f"invalid or duplicate VS resource slot: {slot!r}")
+        seen_slots.add(slot)
+        if resource.get("user_data_dword") != slot * 4:
+            fail(f"VS resource slot {slot} has an inconsistent user-data offset")
+        raw_words = resource.get("descriptor_dwords")
+        if not isinstance(raw_words, list) or len(raw_words) != 4:
+            fail(f"VS resource slot {slot} must preserve four descriptor DWORDs")
+        try:
+            words = [int(word, 0) if isinstance(word, str) else -1 for word in raw_words]
+        except ValueError:
+            fail(f"VS resource slot {slot} contains an invalid descriptor DWORD")
+        if any(not 0 <= word <= 0xFFFFFFFF for word in words):
+            fail(f"VS resource slot {slot} contains a DWORD outside uint32")
+        if values["vs_user_data"][slot * 4:slot * 4 + 4] != words:
+            fail(f"VS resource slot {slot} descriptor does not match captured user data")
+
+        address_value = ((words[1] & 0xFF) << 32) | words[0]
+        stride = (words[1] >> 16) & 0x3FFF
+        records = words[2]
+        data_format = (words[3] >> 15) & 0xF
+        number_format = (words[3] >> 12) & 0x7
+        resource_type = (words[3] >> 30) & 0x3
+        expected_fields = {
+            "address": address_value,
+            "stride": stride,
+            "records": records,
+            "data_format": data_format,
+            "number_format": number_format,
+        }
+        for field, expected in expected_fields.items():
+            actual = address(resource.get(field), f"VS resource slot {slot}.{field}") if field == "address" else resource.get(field)
+            if actual != expected:
+                fail(f"VS resource slot {slot} {field} disagrees with its raw descriptor")
+        if resource_type != 0 or stride == 0 or records == 0:
+            fail(f"VS resource slot {slot} is not a nonempty buffer descriptor")
+        requested_bytes = stride * records
+        if resource.get("requested_bytes") != requested_bytes:
+            fail(f"VS resource slot {slot} byte range disagrees with stride/count")
+        filename = resource.get("file")
+        expected_filename = f"draw_largest_vs_buffer_slot{slot}.bin"
+        if filename != expected_filename:
+            fail(f"VS resource slot {slot} has an unexpected file name")
+        saved_bytes = resource.get("saved_bytes")
+        verify_blob(capture, blob_manifest, expected_filename, saved_bytes)
+        if not isinstance(saved_bytes, int) or saved_bytes > requested_bytes:
+            fail(f"VS resource slot {slot} has an invalid captured byte range")
+        decoded_resources.append({
+            "slot": slot,
+            "address": address_value,
+            "stride": stride,
+            "records": records,
+            "data_format": data_format,
+            "number_format": number_format,
+            "requested_bytes": requested_bytes,
+            "saved_bytes": saved_bytes,
+        })
 
     def array(name: str, data: list[int]) -> str:
         words = ", ".join(f"0x{word:08x}u" for word in data)
@@ -108,12 +175,24 @@ def generate(capture: Path, output: Path) -> None:
             "#include <array>",
             '#include "common/types.h"',
             "namespace CaptureInputs {",
+            "struct VsBufferResource { u32 slot; u64 address; u32 stride; u32 records; u32 data_format; u32 number_format; u64 requested_bytes; u64 saved_bytes; };",
             f"inline constexpr u64 kVsCodeAddr = 0x{values['vs_code_addr']:x}ULL;",
             f"inline constexpr u64 kPsCodeAddr = 0x{values['ps_code_addr']:x}ULL;",
             f"inline constexpr u64 kFetchAddr = 0x{values['fetch_addr']:x}ULL;",
             f"inline constexpr u64 kDescriptorAddr = 0x{values['descriptor_addr']:x}ULL;",
             array("kVsUserData", values["vs_user_data"]),
             array("kPsUserData", values["ps_user_data"]),
+            f"inline constexpr std::array<VsBufferResource, {len(decoded_resources)}> kVsBufferResources{{{{",
+            *[
+                "    {" + ", ".join([
+                    f"{resource['slot']}u", f"0x{resource['address']:x}ULL",
+                    f"{resource['stride']}u", f"{resource['records']}u",
+                    f"{resource['data_format']}u", f"{resource['number_format']}u",
+                    f"{resource['requested_bytes']}ULL", f"{resource['saved_bytes']}ULL",
+                ]) + "},"
+                for resource in decoded_resources
+            ],
+            "}};",
             "} // namespace CaptureInputs",
             "",
         ]

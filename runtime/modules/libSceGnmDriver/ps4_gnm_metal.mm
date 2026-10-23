@@ -953,6 +953,54 @@ static void CaptureLargestDrawState(GuestContext *ctx, uint64_t dcb_addr, size_t
                                                        fetch_attribute_bytes[i]);
     }
 
+    // Preserve directly-addressed VS buffer resources as replay dependencies. The vertex
+    // fetch table above only covers stage input attributes; it does not cover resources such
+    // as a skinning palette or structured constant buffer referenced by later user-data SGPRs.
+    struct CapturedVsBufferResource {
+        uint32_t slot;
+        uint32_t descriptor[4];
+        uint64_t address;
+        uint32_t stride;
+        uint32_t records;
+        uint32_t data_format;
+        uint32_t number_format;
+        size_t requested_bytes;
+        size_t saved_bytes;
+        char filename[64];
+    } vs_buffer_resources[4] = {};
+    size_t vs_buffer_resource_count = 0;
+    size_t vs_buffer_capture_budget = 8u * 1024u * 1024u;
+    for (uint32_t slot = 0; slot < 4; ++slot) {
+        const uint32_t *ud = &g_state.vsUserData[slot * 4];
+        const uint64_t address = ((uint64_t)(ud[1] & 0xFFu) << 32) | ud[0];
+        const uint32_t stride = (ud[1] >> 16) & 0x3FFFu;
+        const uint32_t records = ud[2];
+        const uint32_t resource_type = (ud[3] >> 30) & 0x3u;
+        if (resource_type != 0 || address < 0x10000 || address >= ctx->mem_size ||
+            stride == 0 || records == 0 || records > SIZE_MAX / stride) {
+            continue;
+        }
+        const size_t requested_bytes = (size_t)records * stride;
+        if (requested_bytes == 0 || vs_buffer_capture_budget == 0) continue;
+        const size_t capture_bytes = requested_bytes < vs_buffer_capture_budget
+            ? requested_bytes : vs_buffer_capture_budget;
+        CapturedVsBufferResource *resource =
+            &vs_buffer_resources[vs_buffer_resource_count++];
+        resource->slot = slot;
+        memcpy(resource->descriptor, ud, sizeof(resource->descriptor));
+        resource->address = address;
+        resource->stride = stride;
+        resource->records = records;
+        resource->data_format = (ud[3] >> 15) & 0xFu;
+        resource->number_format = (ud[3] >> 12) & 0x7u;
+        resource->requested_bytes = requested_bytes;
+        snprintf(resource->filename, sizeof(resource->filename),
+                 "draw_largest_vs_buffer_slot%u.bin", slot);
+        resource->saved_bytes = CaptureGuestRange(ctx, directory, resource->filename,
+                                                  address, capture_bytes);
+        vs_buffer_capture_budget -= capture_bytes;
+    }
+
     GcnShaderMetadata vs_meta;
     GcnShaderMetadata ps_meta;
     size_t vs_bytes = 0;
@@ -1033,6 +1081,17 @@ static void CaptureLargestDrawState(GuestContext *ctx, uint64_t dcb_addr, size_t
                     fetch_attribute_records[i], fetch_attribute_data_formats[i],
                     fetch_attribute_number_formats[i], fetch_attribute_components[i],
                     fetch_attribute_bytes[i], fetch_attribute_written[i]);
+        }
+        fprintf(manifest, "\n  ],\n  \"vs_buffer_resources\": [\n");
+        for (size_t i = 0; i < vs_buffer_resource_count; ++i) {
+            const CapturedVsBufferResource &resource = vs_buffer_resources[i];
+            fprintf(manifest,
+                    "    %s{\"slot\": %u, \"user_data_dword\": %u, \"address\": \"0x%llx\", \"stride\": %u, \"records\": %u, \"data_format\": %u, \"number_format\": %u, \"requested_bytes\": %zu, \"saved_bytes\": %zu, \"file\": \"%s\", \"descriptor_dwords\": [\"0x%08x\", \"0x%08x\", \"0x%08x\", \"0x%08x\"]}",
+                    i ? ",\n" : "", resource.slot, resource.slot * 4,
+                    (unsigned long long)resource.address, resource.stride, resource.records,
+                    resource.data_format, resource.number_format, resource.requested_bytes,
+                    resource.saved_bytes, resource.filename, resource.descriptor[0],
+                    resource.descriptor[1], resource.descriptor[2], resource.descriptor[3]);
         }
         fprintf(manifest, "\n  ],\n  \"vs_user_data\": [");
         for (size_t i = 0; i < 16; ++i) fprintf(manifest, "%s%u", i ? ", " : "", g_state.vsUserData[i]);

@@ -48,6 +48,7 @@ def _fixture(capture: Path) -> tuple[dict, dict]:
         "draw_largest_index.bin": index_blob,
         "draw_largest_vertex.bin": bytes(positions),
         "draw_largest_vertex_descriptors.bin": b"",
+        "draw_largest_vs_buffer_slot2.bin": bytes(48),
     }
     for index, (offset_dw, address, data_format, number_format, dst) in enumerate(specs):
         raw = _descriptor(address, stride, records, data_format, number_format, dst)
@@ -65,6 +66,10 @@ def _fixture(capture: Path) -> tuple[dict, dict]:
             "saved_bytes": stride * records,
         })
     payloads["draw_largest_vertex_descriptors.bin"] = bytes(table)
+    vs_user_data = [0] * 16
+    shader_buffer = _descriptor(0x3000, 16, 3, 4, 7, (4, 5, 6, 7))
+    shader_words = list(struct.unpack("<4I", shader_buffer))
+    vs_user_data[8:12] = shader_words
     context_packet = _packet(0x69, (0x0102, 0))
     index_type_packet = _packet(0x2A, (0,))
     draw_packet = _packet(0x27, (3, 0x2000, 0, 3, 0))
@@ -93,6 +98,14 @@ def _fixture(capture: Path) -> tuple[dict, dict]:
                           "records": records, "data_format": 13, "number_format": 7},
         "vertex_descriptor_table": {"saved_bytes": len(table)},
         "fetch_attributes": attributes,
+            "vs_user_data": vs_user_data,
+            "vs_buffer_resources": [{
+                "slot": 2, "user_data_dword": 8, "address": "0x3000", "stride": 16,
+                "records": 3, "data_format": 4, "number_format": 7,
+                "requested_bytes": 48, "saved_bytes": 48,
+                "file": "draw_largest_vs_buffer_slot2.bin",
+                "descriptor_dwords": [f"0x{word:08x}" for word in shader_words],
+            }],
     }
     (capture / "draw_largest.json").write_text(json.dumps(draw), encoding="utf-8")
     return draw, hashes
@@ -127,6 +140,8 @@ def main() -> int:
         assert report["draw"]["base_vertex"] == 0
         assert report["draw"]["triangle_list_count"] == 1
         assert report["position_input"]["referenced_vertex_count"] == 3
+        assert report["vs_buffer_resource_bytes_complete"]
+        assert report["vs_buffer_resources"][0]["guest_address"] == "0x3000"
         assert report["screen_space_geometry"].startswith("NOT_TESTED")
 
         bad_index = root / "bad-index"
@@ -158,6 +173,16 @@ def main() -> int:
         result = _run(bad_descriptor)
         assert result.returncode == 1
         assert "descriptor address" in json.loads(result.stdout)["issues"][0]
+
+        bad_resource = root / "bad-resource-user-data"
+        _fixture(bad_resource)
+        draw_path = bad_resource / "draw_largest.json"
+        draw = json.loads(draw_path.read_text())
+        draw["vs_buffer_resources"][0]["descriptor_dwords"][0] = "0x00003001"
+        draw_path.write_text(json.dumps(draw), encoding="utf-8")
+        result = _run(bad_resource)
+        assert result.returncode == 1
+        assert "disagrees with captured user data" in json.loads(result.stdout)["issues"][0]
 
     print("capture-geometry-audit: PASS (descriptor decode, valid ranges, mismatch rejection)")
     return 0

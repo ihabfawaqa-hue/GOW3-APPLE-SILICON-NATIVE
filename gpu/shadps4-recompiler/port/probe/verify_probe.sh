@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Builds the recompiler probe, translates a captured GoW3 draw, and checks the MSL with Metal.
 #
-# usage: verify_probe.sh <gpu-captures-dir> <build-dir>
+# usage: verify_probe.sh <gpu-captures-dir> <build-dir> [resource-report.json]
 #   <gpu-captures-dir>  e.g. runs/<run>/gpu-captures (must hold draw_largest_*.bin)
 #   <build-dir>         object files, the probe binary and outputs go here (created if missing)
+#   <resource-report>   optional machine-readable VS resource comparison output path
 set -euo pipefail
 
-if [ "$#" -ne 2 ]; then
-    echo "usage: $0 <gpu-captures-dir> <build-dir>" >&2
+if [ "$#" -lt 2 ] || [ "$#" -gt 3 ]; then
+    echo "usage: $0 <gpu-captures-dir> <build-dir> [resource-report.json]" >&2
     exit 2
 fi
 
@@ -42,9 +43,28 @@ compile_unit() {
     local src="$1"
     local obj="$BUILD/obj/$(echo "$src" | tr / _ | sed 's/\.cpp$/.o/')"
     local dep="$obj.d"
-    if [ "${COMPILE_FORCE:-0}" = "0" ] && [ -f "$obj" ] && [ -f "$dep" ] && \
-       make -q -f "$dep" "$obj" >/dev/null 2>&1; then
-        return 0
+    if [ "${COMPILE_FORCE:-0}" = "0" ] && [ -f "$obj" ] && [ -f "$dep" ]; then
+        if python3 - "$obj" "$dep" <<'PY'
+import shlex
+import sys
+from pathlib import Path
+
+obj = Path(sys.argv[1])
+depfile = Path(sys.argv[2])
+try:
+    text = depfile.read_text(encoding="utf-8").replace("\\\n", " ")
+    _, prerequisites = text.split(":", 1)
+    paths = shlex.split(prerequisites)
+    obj_mtime = obj.stat().st_mtime_ns
+    current = all(Path(path).exists() and Path(path).stat().st_mtime_ns <= obj_mtime
+                  for path in paths)
+except (OSError, ValueError):
+    current = False
+sys.exit(0 if current else 1)
+PY
+        then
+            return 0
+        fi
     fi
     echo "[verify] compile $src"
     clang++ "${FLAGS[@]}" "${INC[@]}" -MMD -MF "$dep" -c "$HERE/$src" -o "$obj"
@@ -106,3 +126,10 @@ for stage in vs ps; do
         -o "$BUILD/out/$stage.air"
     echo "[verify] $stage.metal -> $stage.air OK"
 done
+
+if [ "$#" -eq 3 ]; then
+    REPORT="$3"
+    mkdir -p "$(dirname "$REPORT")"
+    cp "$BUILD/out/resource_validation.json" "$REPORT"
+    echo "[verify] VS resource validation report -> $REPORT"
+fi

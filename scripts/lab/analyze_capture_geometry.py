@@ -170,9 +170,76 @@ def analyze(capture: Path) -> dict[str, Any]:
     table_info = draw.get("vertex_descriptor_table")
     dcb_info = draw.get("dcb")
     attributes = draw.get("fetch_attributes")
+    shader_resources = draw.get("vs_buffer_resources", [])
     _require(all(isinstance(v, dict) for v in (draw_info, vb_info, table_info, dcb_info)),
              "draw, vertex_buffer, vertex_descriptor_table, or dcb is missing")
     _require(isinstance(attributes, list), "fetch_attributes is missing")
+    _require(isinstance(shader_resources, list), "vs_buffer_resources must be an array")
+
+    hash_entries = hashes.get("files", [])
+    hash_by_name = {item.get("file"): item for item in hash_entries if isinstance(item, dict)}
+    vs_user_data = draw.get("vs_user_data")
+    verified_shader_resources: list[dict[str, Any]] = []
+    seen_resource_slots: set[int] = set()
+    for resource in shader_resources:
+        _require(isinstance(resource, dict), "vs_buffer_resources entries must be objects")
+        slot = resource.get("slot")
+        _require(isinstance(slot, int) and 0 <= slot <= 3 and slot not in seen_resource_slots,
+                 f"unexpected or duplicate VS buffer slot {slot!r}")
+        seen_resource_slots.add(slot)
+        filename = resource.get("file")
+        expected_filename = f"draw_largest_vs_buffer_slot{slot}.bin"
+        _require(filename == expected_filename, f"VS buffer slot {slot} has an invalid file name")
+        _require(isinstance(vs_user_data, list) and len(vs_user_data) == 16,
+                 "capture is missing the 16 VS user-data DWORDs")
+        descriptor_words = resource.get("descriptor_dwords")
+        _require(isinstance(descriptor_words, list) and len(descriptor_words) == 4,
+                 f"VS buffer slot {slot} has no four-DWORD descriptor")
+        try:
+            words = [int(value, 0) if isinstance(value, str) else -1 for value in descriptor_words]
+        except ValueError as exc:
+            raise ValueError(f"VS buffer slot {slot} has invalid descriptor DWORDs") from exc
+        _require(vs_user_data[slot * 4:slot * 4 + 4] == words,
+                 f"VS buffer slot {slot} descriptor disagrees with captured user data")
+        address = ((words[1] & 0xFF) << 32) | words[0]
+        stride = (words[1] >> 16) & 0x3FFF
+        records = words[2]
+        data_format = (words[3] >> 15) & 0xF
+        number_format = (words[3] >> 12) & 0x7
+        resource_type = (words[3] >> 30) & 0x3
+        _require(resource_type == 0 and stride > 0 and records > 0,
+                 f"VS buffer slot {slot} is not a nonempty buffer descriptor")
+        requested_bytes = stride * records
+        _require(resource.get("address") == f"0x{address:x}" and
+                 resource.get("stride") == stride and resource.get("records") == records and
+                 resource.get("data_format") == data_format and
+                 resource.get("number_format") == number_format and
+                 resource.get("requested_bytes") == requested_bytes,
+                 f"VS buffer slot {slot} summary disagrees with the raw descriptor")
+        saved_bytes = resource.get("saved_bytes")
+        _require(isinstance(saved_bytes, int) and 0 <= saved_bytes <= requested_bytes,
+                 f"VS buffer slot {slot} has an invalid captured byte range")
+        blob = capture / expected_filename
+        entry = hash_by_name.get(expected_filename)
+        _require(blob.is_file() and entry is not None,
+                 f"VS buffer slot {slot} capture or hash entry is missing")
+        data = blob.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        _require(len(data) == saved_bytes and entry.get("bytes") == len(data) and
+                 entry.get("sha256") == digest,
+                 f"VS buffer slot {slot} size/hash does not match its capture manifest")
+        blobs[expected_filename] = data
+        verified_shader_resources.append({
+            "slot": slot,
+            "guest_address": f"0x{address:x}",
+            "stride": stride,
+            "records": records,
+            "data_format": data_format,
+            "number_format": number_format,
+            "requested_bytes": requested_bytes,
+            "saved_bytes": saved_bytes,
+            "complete": saved_bytes == requested_bytes,
+        })
     dcb_blob = blobs["draw_largest_dcb.bin"]
     _require(dcb_info.get("saved_bytes") == len(dcb_blob),
              "DCB saved byte count disagrees with the file")
@@ -306,6 +373,8 @@ def analyze(capture: Path) -> dict[str, Any]:
             "triangle_list_count": index_count // 3 if primitive == 4 and index_count % 3 == 0 else None,
         },
         "attributes": sorted(decoded, key=lambda attr: attr["index"]),
+        "vs_buffer_resources": verified_shader_resources,
+        "vs_buffer_resource_bytes_complete": all(r["complete"] for r in verified_shader_resources),
         "position_input": {
             "format": "Format32_32_32 Float",
             "referenced_vertex_count": len(referenced),

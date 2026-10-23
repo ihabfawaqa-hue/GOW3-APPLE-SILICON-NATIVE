@@ -15,10 +15,15 @@ HERE="$(cd "$(dirname "$0")/../.." && pwd)"   # gpu/shadps4-recompiler
 CAPTURE="$(cd "$1" && pwd)"
 BUILD="$2"
 mkdir -p "$BUILD/obj" "$BUILD/out"
+python3 "$(dirname "$0")/generate_capture_header.py" "$CAPTURE" "$BUILD/out/capture_info.h"
+if ! command -v spirv-val >/dev/null 2>&1; then
+    echo "[verify] spirv-val is required to validate emitted modules" >&2
+    exit 1
+fi
 
 FLAGS=(-std=c++23 -O1 -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function
        -Wno-sign-compare -Wno-missing-field-initializers -Wno-deprecated-declarations)
-INC=(-I"$HERE/shims" -I"$HERE" -I"$HERE/src" -I"$HERE/sirit/include" -I"$HERE/sirit/src"
+INC=(-I"$BUILD/out" -I"$HERE/shims" -I"$HERE" -I"$HERE/src" -I"$HERE/sirit/include" -I"$HERE/sirit/src"
      -I"$HERE/SPIRV-Headers" -I/opt/homebrew/include -I/opt/homebrew/include/spirv_cross)
 
 # Every upstream .cpp the recompiler needs, except the x86-64-only flatten pass (replaced by
@@ -36,11 +41,35 @@ SOURCES=$(
 compile_unit() {
     local src="$1"
     local obj="$BUILD/obj/$(echo "$src" | tr / _ | sed 's/\.cpp$/.o/')"
-    clang++ "${FLAGS[@]}" "${INC[@]}" -c "$HERE/$src" -o "$obj"
+    local dep="$obj.d"
+    if [ "${COMPILE_FORCE:-0}" = "0" ] && [ -f "$obj" ] && [ -f "$dep" ] && \
+       make -q -f "$dep" "$obj" >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "[verify] compile $src"
+    clang++ "${FLAGS[@]}" "${INC[@]}" -MMD -MF "$dep" -c "$HERE/$src" -o "$obj"
 }
 
-JOBS="$(sysctl -n hw.ncpu)"
-echo "[verify] compiling $(echo "$SOURCES" | wc -l | tr -d ' ') units with $JOBS jobs"
+# Rebuild all units when compiler flags or include paths change. Dependency files handle
+# source/header changes between runs, so unchanged probe iterations do not recompile the core.
+{
+    printf '%s\n' "${FLAGS[@]}" "${INC[@]}"
+    clang++ --version | head -n 1
+} > "$BUILD/compile.signature.new"
+COMPILE_FORCE=0
+if ! cmp -s "$BUILD/compile.signature.new" "$BUILD/compile.signature"; then
+    COMPILE_FORCE=1
+    mv "$BUILD/compile.signature.new" "$BUILD/compile.signature"
+else
+    rm "$BUILD/compile.signature.new"
+fi
+
+JOBS="${GOW3_RECOMP_JOBS:-4}"
+if ! [[ "$JOBS" =~ ^[1-8]$ ]]; then
+    echo "[verify] GOW3_RECOMP_JOBS must be between 1 and 8" >&2
+    exit 2
+fi
+echo "[verify] checking $(echo "$SOURCES" | wc -l | tr -d ' ') units (incremental, max $JOBS workers)"
 pids=()
 for src in $SOURCES; do
     while [ "$(jobs -rp | wc -l)" -ge "$JOBS" ]; do
@@ -64,6 +93,12 @@ find "$BUILD/obj" -name '*.o' | sort | xargs clang++ -o "$BUILD/recomp_probe" \
 
 echo "[verify] translating captured draw from $CAPTURE"
 "$BUILD/recomp_probe" "$CAPTURE" "$BUILD/out"
+
+echo "[verify] validating emitted SPIR-V for Vulkan 1.3"
+for stage in vs ps; do
+    spirv-val --target-env vulkan1.3 "$BUILD/out/$stage.spv"
+    echo "[verify] $stage.spv structural Vulkan validation OK"
+done
 
 echo "[verify] compiling emitted MSL with the Metal compiler"
 for stage in vs ps; do

@@ -24,6 +24,7 @@
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/runtime_info.h"
+#include "capture_info.h"
 
 #include "spirv_msl.hpp"
 
@@ -51,7 +52,6 @@ void WriteFile(const std::string& path, const void* data, size_t size) {
     out.write(static_cast<const char*>(data), static_cast<std::streamsize>(size));
 }
 
-// Host hook used by the recompiler (see port/guest_memory.h).
 } // namespace
 
 namespace Shader {
@@ -70,20 +70,6 @@ const void* GuestToHost(u64 guest_addr) {
 } // namespace Shader
 
 namespace {
-
-// user_data[16] for each stage, copied from draw_largest.json in the capture.
-constexpr std::array<u32, 16> kVsUserData{
-    4217559780u, 0u, 257965188u, 1u, 0u, 0u, 0u, 0u, 126703936u, 4194304u, 254u, 537031172u,
-    257965044u, 1048577u, 9u, 537362348u};
-constexpr std::array<u32, 16> kPsUserData{
-    0u, 0u, 224396332u, 1u, 257949720u, 1048577u, 1u, 537362348u,
-    15720448u, 0u, 0u, 0u, 146u, 0u, 16777216u, 0u};
-
-// Guest addresses from draw_largest.json.
-constexpr u64 kVsCodeAddr = 0xfb62d800ULL;
-constexpr u64 kPsCodeAddr = 0xfb62d400ULL;
-constexpr u64 kFetchAddr = 0xfb62dae4ULL;
-constexpr u64 kDescriptorTableAddr = 0x10f603c84ULL;
 
 void Translate(const char* name, Shader::HwStage hw_stage, Shader::SwStage sw_stage,
                const std::vector<u8>& code_bytes, const std::array<u32, 16>& user_data,
@@ -113,7 +99,10 @@ void Translate(const char* name, Shader::HwStage hw_stage, Shader::SwStage sw_st
     }
 
     Shader::Profile profile{};
-    profile.supported_spirv = 0x00010000;
+    // Match the vendored renderer's production pipeline profile (SPIR-V 1.6), rather than
+    // Sirit's default 1.0 profile. Keep device features explicit: this offline translator
+    // cannot claim that MoltenVK supports an optional feature.
+    profile.supported_spirv = 0x00010600;
     profile.subgroup_size = 32;
 
     Shader::Pools pools;
@@ -155,15 +144,15 @@ int main(int argc, char** argv) {
 
     std::vector<u8> vs_code = ReadFile(capture + "/draw_largest_vs.bin");
     std::vector<u8> ps_code = ReadFile(capture + "/draw_largest_ps.bin");
-    g_regions.push_back({kVsCodeAddr, vs_code});
-    g_regions.push_back({kPsCodeAddr, ps_code});
-    g_regions.push_back({kFetchAddr, ReadFile(capture + "/draw_largest_fetch.bin")});
-    g_regions.push_back(
-        {kDescriptorTableAddr, ReadFile(capture + "/draw_largest_vertex_descriptors.bin")});
+    g_regions.push_back({CaptureInputs::kVsCodeAddr, vs_code});
+    g_regions.push_back({CaptureInputs::kPsCodeAddr, ps_code});
+    g_regions.push_back({CaptureInputs::kFetchAddr, ReadFile(capture + "/draw_largest_fetch.bin")});
+    g_regions.push_back({CaptureInputs::kDescriptorAddr,
+                         ReadFile(capture + "/draw_largest_vertex_descriptors.bin")});
 
-    Translate("vs", Shader::HwStage::Vertex, Shader::SwStage::Vertex, vs_code, kVsUserData,
-              out_dir);
-    Translate("ps", Shader::HwStage::Fragment, Shader::SwStage::Fragment, ps_code, kPsUserData,
-              out_dir);
+    Translate("vs", Shader::HwStage::Vertex, Shader::SwStage::Vertex, vs_code,
+              CaptureInputs::kVsUserData, out_dir);
+    Translate("ps", Shader::HwStage::Fragment, Shader::SwStage::Fragment, ps_code,
+              CaptureInputs::kPsUserData, out_dir);
     return 0;
 }

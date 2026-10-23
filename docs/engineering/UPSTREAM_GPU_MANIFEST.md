@@ -21,7 +21,7 @@ The candidate includes all three requested GoW3 fixes and their regression tests
 
 ## Current isolated build/import record
 
-The isolated candidate target compiles and links as `/tmp/gow3_gpu_import_cmake/libgow3gpu.dylib` (Mach-O arm64). Its exact source, submodule pins, VMA license/hash, Homebrew build dependencies, and every local platform/ARM64 adaptation are listed in the import worktree's `third_party/gow3gpu/IMPORT_MANIFEST.md`.
+The isolated candidate target compiles and links as `/tmp/gow3_gpu_import_cmake/libgow3gpu.dylib` (Mach-O arm64). The source import is `d003e97`; the native port, feature probes, local platform/ARM64 adaptations, and exact submodule gitlinks are committed on isolated branch `luna/gow3gpu-integration` at `342f841`. The VMA license/hash, Homebrew build dependencies, and full patch record are listed in the import worktree's `third_party/gow3gpu/IMPORT_MANIFEST.md`.
 
 The local changes add native timing/thread helpers, ARM-safe CPU relax, Mach-O embedded-font symbols, PM4 address conversion, macOS build rules, and Vulkan portability-enumeration/device-subset setup. They do not remove the renderer's required device features or alter Liverpool/shader/cache/render algorithms. The C ABI registration smoke resolves a known kernel NID using test-only runtime callback stubs; it is not a guest-memory or GPU-initialization test.
 

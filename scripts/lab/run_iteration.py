@@ -25,6 +25,7 @@ import zlib
 from collections import Counter
 from pathlib import Path
 from audio_metrics import inspect_float_wav, parse_ajm_decode_log, parse_audioout_log
+from summarize_draw_trace import summarize as summarize_draw_trace
 
 try:
     from PIL import Image as _PILImage
@@ -49,7 +50,12 @@ SOURCE_FILES = [
     "runtime/modules/libSceVideoOut/ps4_videoout.c",
     "scripts/lab/run_iteration.py",
     "scripts/lab/audio_metrics.py",
+    "scripts/lab/summarize_draw_trace.py",
+    "scripts/lab/replay_captured_draw.py",
+    "scripts/lab/captured_draw_metal_replay.mm",
     "tests/test_audio_metrics.py",
+    "tests/test_summarize_draw_trace.py",
+    "tests/test_captured_draw_replay_png.py",
     "tests/test_texture_descriptor_decoding.py",
     "tests/test_authenticity_classifier.py",
     "tests/test_shader_telemetry_truth.py",
@@ -742,12 +748,22 @@ def main() -> int:
     latest_frame = next(
         (record for record in reversed(frames) if "frame_assessment" in record), None
     )
+    draw_trace_path = run_dir / "gpu-captures" / "draw_events.jsonl"
+    draw_trace_summary = {"status": "NOT_CAPTURED"}
+    if draw_trace_path.is_file():
+        try:
+            draw_trace_summary = summarize_draw_trace(draw_trace_path)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            draw_trace_summary = {"status": "FAIL", "error": str(exc)}
+        write_json(run_dir / "gpu-captures" / "draw_trace_summary.json", draw_trace_summary)
+        gpu["draw_trace_summary"] = draw_trace_summary
     capture_files = sorted(
         path for path in (run_dir / "gpu-captures").iterdir() if path.is_file()
     )
     capture_manifest = {
         "status": "CAPTURED_PARTIAL_DRAW_SNAPSHOT" if any(path.suffix == ".json" for path in capture_files) else "NOT_CAPTURED",
-        "replay_status": "NOT_IMPLEMENTED",
+        "replay_status": "NOT_RUN_BY_SMOKE",
+        "draw_trace_summary": draw_trace_summary,
         "files": [
             {"file": path.name, "bytes": path.stat().st_size, "sha256": sha256(path)}
             for path in capture_files
@@ -872,7 +888,7 @@ def main() -> int:
             f"; same-index MAE {comparison['mean_absolute_rgb_difference_64x36']} / 255"
             if comparison.get("mean_absolute_rgb_difference_64x36") is not None else ""
         ),
-        f"- GPU state capture: **{capture_manifest['status']}** ({len(capture_files)} files); replay: NOT_IMPLEMENTED",
+        f"- GPU state capture: **{capture_manifest['status']}** ({len(capture_files)} files); diagnostic replay: NOT_RUN_BY_SMOKE",
         f"- First blocker: {blocker}",
         f"- Artifacts: `{run_dir}`", "",
         "Counters and color statistics describe observed activity only. They do not establish correct rendering.",
@@ -882,7 +898,7 @@ def main() -> int:
     print(f"BACKEND: {gpu['active_backend']}" + (f" ({gpu['metal_device']})" if gpu["metal_device"] else ""))
     print(f"PRESENTS: {gpu['presentation_log_entries']} | FRAMES: {len(frames)} | AUTHENTICITY: UNVERIFIED")
     print(f"FRAME TYPES: {dict(frame_classifications)}")
-    print(f"GPU CAPTURE: {capture_manifest['status']} ({len(capture_files)} files), replay NOT_IMPLEMENTED")
+    print(f"GPU CAPTURE: {capture_manifest['status']} ({len(capture_files)} files), diagnostic replay NOT_RUN_BY_SMOKE")
     print(f"VERDICT: {verdict}")
     print(f"FIRST BLOCKER: {blocker}")
     print(f"REPORT: {run_dir / 'summary.md'}")

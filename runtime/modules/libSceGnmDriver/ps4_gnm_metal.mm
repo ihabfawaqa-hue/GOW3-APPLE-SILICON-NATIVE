@@ -18,8 +18,11 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdarg.h>
 #include <string.h>
 #include <unistd.h>
+#include <array>
+#include <chrono>
 #include <algorithm>
 #include <cmath>
 #include <mutex>
@@ -359,6 +362,166 @@ static uint64_t g_resolved_cb_gpu_addr = 0;
 static size_t g_resolved_cb_bytes = 0;
 static uint32_t g_largest_draw_capture_index_count = 0;
 static uint32_t g_draw_capture_updates = 0;
+static constexpr size_t kDrawTraceCapacity = 512;
+static constexpr size_t kDrawTraceRecordBytes = 4096;
+static std::array<std::array<char, kDrawTraceRecordBytes>, kDrawTraceCapacity> g_draw_trace_ring{};
+static std::string g_draw_trace_directory;
+static uint64_t g_draw_trace_sequence = 0;
+static uint64_t g_draw_trace_last_flushed_sequence = 0;
+static uint32_t g_draw_trace_snapshot_count = 0;
+static std::chrono::steady_clock::time_point g_draw_trace_last_flush{};
+
+static bool DrawTraceAppendFormat(char *buffer, size_t capacity, size_t *used,
+                                  const char *format, ...) {
+    if (!buffer || !used || *used >= capacity) return false;
+    va_list args;
+    va_start(args, format);
+    const int written = vsnprintf(buffer + *used, capacity - *used, format, args);
+    va_end(args);
+    if (written < 0 || (size_t)written >= capacity - *used) return false;
+    *used += (size_t)written;
+    return true;
+}
+
+static bool DrawTraceAppendDwords(char *buffer, size_t capacity, size_t *used,
+                                  const uint32_t *words, size_t count) {
+    if (!DrawTraceAppendFormat(buffer, capacity, used, "[")) return false;
+    for (size_t i = 0; i < count; ++i) {
+        if (!DrawTraceAppendFormat(buffer, capacity, used, "%s\"0x%08x\"", i ? "," : "", words[i])) return false;
+    }
+    return DrawTraceAppendFormat(buffer, capacity, used, "]");
+}
+
+static bool WriteDrawEventTrace(FILE *file, uint64_t presentation_number) {
+    if (!file || g_draw_trace_sequence == 0) return false;
+    const uint64_t first_sequence = g_draw_trace_sequence - (uint64_t)std::min<uint64_t>(g_draw_trace_sequence, kDrawTraceCapacity) + 1;
+    fprintf(file,
+            "{\"type\":\"trace_header\",\"version\":1,\"mode\":\"last_draws_ring\","
+            "\"capacity\":%zu,\"retained\":%zu,\"first_sequence\":%llu,\"last_sequence\":%llu,"
+            "\"presentation_number\":%llu}\n",
+            kDrawTraceCapacity, (size_t)std::min<uint64_t>(g_draw_trace_sequence, kDrawTraceCapacity),
+            (unsigned long long)first_sequence, (unsigned long long)g_draw_trace_sequence,
+            (unsigned long long)presentation_number);
+    const size_t retained = (size_t)std::min<uint64_t>(g_draw_trace_sequence, kDrawTraceCapacity);
+    const size_t first_index = g_draw_trace_sequence > kDrawTraceCapacity
+        ? (size_t)(g_draw_trace_sequence % kDrawTraceCapacity) : 0;
+    for (size_t i = 0; i < retained; ++i) {
+        const auto &record = g_draw_trace_ring[(first_index + i) % kDrawTraceCapacity];
+        if (record[0]) fputs(record.data(), file);
+    }
+    return !ferror(file);
+}
+
+// Keep the most recent fixed-size draw window in memory and periodically replace a
+// bounded JSONL file. This records state only; it does not alter GPU command ordering.
+static void FlushDrawEventTrace(bool force = false) {
+    if (g_draw_trace_directory.empty() || g_draw_trace_sequence == 0) return;
+    const auto now = std::chrono::steady_clock::now();
+    const bool enough_new_events = g_draw_trace_sequence - g_draw_trace_last_flushed_sequence >= 64;
+    const bool first_flush = g_draw_trace_last_flush.time_since_epoch().count() == 0;
+    const bool aged = first_flush || now - g_draw_trace_last_flush >= std::chrono::milliseconds(500);
+    if (!force && !first_flush && (!enough_new_events || !aged)) return;
+
+    char path[2048];
+    const int path_len = snprintf(path, sizeof(path), "%s/draw_events.jsonl", g_draw_trace_directory.c_str());
+    if (path_len <= 0 || (size_t)path_len >= sizeof(path)) return;
+    FILE *file = fopen(path, "wb");
+    if (!file) return;
+    const bool written = WriteDrawEventTrace(file, 0);
+    fflush(file);
+    const bool ok = written && !ferror(file);
+    fclose(file);
+    if (!ok) return;
+    g_draw_trace_last_flushed_sequence = g_draw_trace_sequence;
+    g_draw_trace_last_flush = now;
+}
+
+static void SaveDrawEventSnapshot(uint64_t presentation_number) {
+    constexpr uint32_t kMaxPresentationSnapshots = 64;
+    if (g_draw_trace_directory.empty() || g_draw_trace_sequence == 0 ||
+        g_draw_trace_snapshot_count >= kMaxPresentationSnapshots) return;
+    char path[2048];
+    const int path_len = snprintf(path, sizeof(path), "%s/draw_events_present_%06llu.jsonl",
+                                  g_draw_trace_directory.c_str(),
+                                  (unsigned long long)presentation_number);
+    if (path_len <= 0 || (size_t)path_len >= sizeof(path)) return;
+    FILE *file = fopen(path, "wb");
+    if (!file) return;
+    const bool written = WriteDrawEventTrace(file, presentation_number);
+    fflush(file);
+    const bool ok = written && !ferror(file);
+    fclose(file);
+    if (!ok) {
+        unlink(path);
+        return;
+    }
+    ++g_draw_trace_snapshot_count;
+}
+
+static void CaptureDrawEvent(uint64_t submission_id, uint32_t dcb_index,
+                             uint64_t dcb_addr, uint32_t dcb_size, uint32_t packet_offset_dw,
+                             uint64_t index_addr, uint32_t index_count,
+                             const uint32_t *payload, uint32_t payload_dw, bool pipeline_ready) {
+    const char *directory = getenv("PS4_GPU_CAPTURE_DIR");
+    if (!directory || !directory[0]) return;
+    if (g_draw_trace_directory != directory) {
+        g_draw_trace_directory = directory;
+        g_draw_trace_sequence = 0;
+        g_draw_trace_last_flushed_sequence = 0;
+        g_draw_trace_snapshot_count = 0;
+        g_draw_trace_last_flush = {};
+        for (auto &record : g_draw_trace_ring) record[0] = '\0';
+    }
+
+    char record[kDrawTraceRecordBytes] = {};
+    size_t used = 0;
+    const uint64_t timestamp_ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    const uint64_t sequence = g_draw_trace_sequence + 1;
+    if (!DrawTraceAppendFormat(record, sizeof(record), &used,
+            "{\"type\":\"draw_index_2\",\"sequence\":%llu,\"timestamp_ns\":%llu,"
+            "\"submission\":%llu,\"dcb_index\":%u,\"dcb_address\":\"0x%llx\",\"dcb_bytes\":%u,"
+            "\"packet_offset_dwords\":%u,\"index_address\":\"0x%llx\",\"index_count\":%u,"
+            "\"index_type_bits\":%u,\"base_vertex\":%d,\"primitive_type\":%u,"
+            "\"vs_address\":\"0x%llx\",\"ps_address\":\"0x%llx\",\"pipeline_ready\":%s,"
+            "\"color_targets\":[",
+            (unsigned long long)sequence, (unsigned long long)timestamp_ns,
+            (unsigned long long)submission_id, dcb_index, (unsigned long long)dcb_addr, dcb_size,
+            packet_offset_dw, (unsigned long long)index_addr, index_count,
+            g_state.indexType == MTLIndexTypeUInt16 ? 16u : 32u, g_state.vgtIndexOffset,
+            g_state.guestPrimitiveType, (unsigned long long)g_state.vsGpuAddr,
+            (unsigned long long)g_state.psGpuAddr, pipeline_ready ? "true" : "false")) return;
+
+    for (size_t i = 0; i < 8; ++i) {
+        if (!DrawTraceAppendFormat(record, sizeof(record), &used,
+                "%s{\"base\":\"0x%llx\",\"info\":\"0x%08x\"}", i ? "," : "",
+                (unsigned long long)g_state.colorBufferBase[i], g_state.colorBufferInfo[i])) return;
+    }
+    if (!DrawTraceAppendFormat(record, sizeof(record), &used,
+            "],\"depth_target\":\"0x%llx\",\"blend\":[%u,%u,%u,%u,%u,%u,%u],"
+            "\"depth\":[%u,%u],\"target_mask\":\"0x%08x\",\"viewport\":[%.4f,%.4f,%.4f,%.4f,%.4f,%.4f],"
+            "\"scissor\":[%lu,%lu,%lu,%lu],\"vs_user_data\":",
+            (unsigned long long)g_state.depthBufferBase, g_state.blendEnable ? 1u : 0u,
+            (unsigned)g_state.srcRgbFactor, (unsigned)g_state.dstRgbFactor, (unsigned)g_state.rgbOp,
+            (unsigned)g_state.srcAlphaFactor, (unsigned)g_state.dstAlphaFactor, (unsigned)g_state.alphaOp,
+            g_state.depthWriteEnable ? 1u : 0u, (unsigned)g_state.depthCompareFunc,
+            g_state.cbTargetMask, g_state.viewport.originX, g_state.viewport.originY,
+            g_state.viewport.width, g_state.viewport.height, g_state.viewport.znear, g_state.viewport.zfar,
+            (unsigned long)g_state.scissor.x, (unsigned long)g_state.scissor.y,
+            (unsigned long)g_state.scissor.width, (unsigned long)g_state.scissor.height) ||
+        !DrawTraceAppendDwords(record, sizeof(record), &used, g_state.vsUserData, 16) ||
+        !DrawTraceAppendFormat(record, sizeof(record), &used, ",\"ps_user_data\":") ||
+        !DrawTraceAppendDwords(record, sizeof(record), &used, g_state.psUserData, 16) ||
+        !DrawTraceAppendFormat(record, sizeof(record), &used, ",\"payload\":")) return;
+    const size_t saved_payload_dwords = std::min<size_t>(payload_dw, 16);
+    if (!DrawTraceAppendDwords(record, sizeof(record), &used, payload, saved_payload_dwords) ||
+        !DrawTraceAppendFormat(record, sizeof(record), &used, ",\"payload_truncated\":%s}\n",
+                               payload_dw > saved_payload_dwords ? "true" : "false")) return;
+
+    g_draw_trace_ring[g_draw_trace_sequence % kDrawTraceCapacity] = {};
+    memcpy(g_draw_trace_ring[g_draw_trace_sequence % kDrawTraceCapacity].data(), record, used + 1);
+    ++g_draw_trace_sequence;
+}
 
 static int32_t SignExtend16(uint32_t value) {
     return static_cast<int16_t>(value & 0xFFFFu);
@@ -888,6 +1051,30 @@ static size_t CaptureGuestRange(GuestContext *ctx, const char *directory, const 
     return written;
 }
 
+static bool CaptureShaderAddressFilterMatches(void) {
+    const char *vs_filter = getenv("GOW3_CAPTURE_DRAW_VS");
+    const char *ps_filter = getenv("GOW3_CAPTURE_DRAW_PS");
+    const bool has_vs_filter = vs_filter && vs_filter[0];
+    const bool has_ps_filter = ps_filter && ps_filter[0];
+    if (!has_vs_filter && !has_ps_filter) return true;
+
+    char *vs_end = nullptr;
+    char *ps_end = nullptr;
+    const uint64_t wanted_vs = has_vs_filter ? strtoull(vs_filter, &vs_end, 0) : 0;
+    const uint64_t wanted_ps = has_ps_filter ? strtoull(ps_filter, &ps_end, 0) : 0;
+    static bool invalid_filter_logged = false;
+    if ((has_vs_filter && (vs_end == vs_filter || *vs_end != '\0')) ||
+        (has_ps_filter && (ps_end == ps_filter || *ps_end != '\0'))) {
+        if (!invalid_filter_logged) {
+            invalid_filter_logged = true;
+            fprintf(stderr, "[ps4-gnm-metal] invalid GOW3_CAPTURE_DRAW_VS/PS address filter\n");
+        }
+        return false;
+    }
+    return (!has_vs_filter || wanted_vs == g_state.vsGpuAddr) &&
+           (!has_ps_filter || wanted_ps == g_state.psGpuAddr);
+}
+
 static void CaptureLargestDrawState(GuestContext *ctx, uint64_t dcb_addr, size_t dcb_size,
                                     uint32_t packet_offset_dw, uint32_t opcode,
                                     const uint32_t *payload, uint32_t payload_dw,
@@ -895,6 +1082,7 @@ static void CaptureLargestDrawState(GuestContext *ctx, uint64_t dcb_addr, size_t
                                     size_t index_bytes) {
     const char *directory = getenv("PS4_GPU_CAPTURE_DIR");
     if (!directory || !directory[0] || !ctx || !ctx->mem_base || index_count < 256 ||
+        !CaptureShaderAddressFilterMatches() ||
         index_count <= g_largest_draw_capture_index_count || g_draw_capture_updates >= 8) return;
     g_largest_draw_capture_index_count = index_count;
     ++g_draw_capture_updates;
@@ -1001,6 +1189,102 @@ static void CaptureLargestDrawState(GuestContext *ctx, uint64_t dcb_addr, size_t
         vs_buffer_capture_budget -= capture_bytes;
     }
 
+    // Capture the exact flattened user-data buffer and resolved guest buffers used by the
+    // pinned GCN translator. The offline probe must not treat its unfilled flat-buffer slots
+    // as real zero descriptors.
+    GcnTranslate::SetGuestMemory(ctx->mem_base, ctx->mem_size);
+    std::string vs_input_error;
+    auto diagnostic_vs = GcnTranslate::Translate(
+        GcnTranslate::Stage::Vertex, g_state.vsGpuAddr, g_state.vsUserData, 0,
+        GcnTranslate::FragmentState{}, &vs_input_error);
+    GcnTranslate::FlatUserDataSnapshot flat_user_data{};
+    std::vector<GcnTranslate::Resource> resolved_vs_buffers;
+    std::vector<GcnTranslate::VertexInput> resolved_vertex_inputs;
+    bool flat_user_data_captured = false;
+    if (diagnostic_vs) {
+        flat_user_data = GcnTranslate::CaptureFlatUserData(*diagnostic_vs, g_state.vsUserData);
+        resolved_vs_buffers = GcnTranslate::ResolveBuffers(*diagnostic_vs, g_state.vsUserData);
+        resolved_vertex_inputs = GcnTranslate::ResolveVertexInputs(*diagnostic_vs, g_state.vsUserData);
+        flat_user_data_captured = !flat_user_data.words.empty();
+    }
+
+    char flat_userdata_filename[96] = {};
+    size_t flat_userdata_saved = 0;
+    if (flat_user_data_captured &&
+        flat_user_data.words.size() <= (1024u * 1024u) / sizeof(uint32_t)) {
+        snprintf(flat_userdata_filename, sizeof(flat_userdata_filename),
+                 "draw_largest_vs_flat_userdata_update%u.bin", g_draw_capture_updates);
+        char path[2048];
+        const int length = snprintf(path, sizeof(path), "%s/%s", directory,
+                                    flat_userdata_filename);
+        if (length > 0 && (size_t)length < sizeof(path)) {
+            FILE *flat_file = fopen(path, "wb");
+            if (flat_file) {
+                flat_userdata_saved = fwrite(flat_user_data.words.data(), sizeof(uint32_t),
+                                             flat_user_data.words.size(), flat_file) * sizeof(uint32_t);
+                fclose(flat_file);
+            }
+        }
+    }
+
+    struct CapturedResolvedBuffer {
+        GcnTranslate::Resource resource{};
+        size_t saved_bytes = 0;
+        char filename[96] = {};
+    } captured_resolved_buffers[40] = {};
+    size_t captured_resolved_buffer_count = 0;
+    size_t resolved_buffer_capture_budget = 8u * 1024u * 1024u;
+    for (const auto &resource : resolved_vs_buffers) {
+        if (resource.kind != GcnTranslate::ResourceKind::Buffer ||
+            captured_resolved_buffer_count >= std::size(captured_resolved_buffers)) {
+            continue;
+        }
+        auto &captured = captured_resolved_buffers[captured_resolved_buffer_count++];
+        captured.resource = resource;
+        if (!resource.guest_memory || resource.guest_bytes == 0 ||
+            resource.guest_bytes > SIZE_MAX || resolved_buffer_capture_budget == 0) {
+            continue;
+        }
+        const size_t request = static_cast<size_t>(std::min<uint64_t>(
+            resource.guest_bytes, resolved_buffer_capture_budget));
+        snprintf(captured.filename, sizeof(captured.filename),
+                 "draw_largest_vs_resolved_buffer_update%u_%u.bin",
+                 g_draw_capture_updates, resource.info_index);
+        captured.saved_bytes = CaptureGuestRange(ctx, directory, captured.filename,
+                                                resource.guest_addr, request);
+        resolved_buffer_capture_budget -= request;
+    }
+
+    // Capture the exact V# inputs selected by the pinned GCN frontend. The legacy fetch-table
+    // snapshot below is only a partial parser view and can disagree with the shader's actual
+    // attribute descriptors; replay must bind the inputs the translated MSL declares.
+    struct CapturedVertexInput {
+        GcnTranslate::VertexInput input{};
+        size_t requested_bytes = 0;
+        size_t saved_bytes = 0;
+        char filename[96] = {};
+    } captured_vertex_inputs[8] = {};
+    size_t captured_vertex_input_count = 0;
+    size_t vertex_input_capture_budget = 8u * 1024u * 1024u;
+    for (const auto &input : resolved_vertex_inputs) {
+        if (captured_vertex_input_count >= std::size(captured_vertex_inputs) ||
+            input.location >= 8 || input.base < 0x10000 || input.base >= ctx->mem_size ||
+            input.stride == 0 || input.num_records == 0 ||
+            input.num_records > SIZE_MAX / input.stride) {
+            continue;
+        }
+        auto &captured = captured_vertex_inputs[captured_vertex_input_count++];
+        captured.input = input;
+        captured.requested_bytes = (size_t)input.stride * input.num_records;
+        const size_t request = std::min(captured.requested_bytes, vertex_input_capture_budget);
+        snprintf(captured.filename, sizeof(captured.filename),
+                 "draw_largest_vs_input_update%u_loc%u.bin",
+                 g_draw_capture_updates, input.location);
+        captured.saved_bytes = CaptureGuestRange(ctx, directory, captured.filename,
+                                                input.base, request);
+        vertex_input_capture_budget -= request;
+    }
+
     GcnShaderMetadata vs_meta;
     GcnShaderMetadata ps_meta;
     size_t vs_bytes = 0;
@@ -1101,6 +1385,94 @@ static void CaptureLargestDrawState(GuestContext *ctx, uint64_t dcb_addr, size_t
         for (uint32_t i = 0; payload && i < payload_dw; ++i) fprintf(manifest, "%s%u", i ? ", " : "", payload[i]);
         fprintf(manifest, "]\n}\n");
         fclose(manifest);
+    }
+    char inputs_path[2048];
+    const int inputs_path_length = snprintf(inputs_path, sizeof(inputs_path),
+                                            "%s/draw_largest_inputs.json", directory);
+    FILE *inputs_manifest = inputs_path_length > 0 &&
+                                    (size_t)inputs_path_length < sizeof(inputs_path)
+                                ? fopen(inputs_path, "w")
+                                : nullptr;
+    if (inputs_manifest) {
+        const size_t flat_word_count = flat_userdata_saved / sizeof(uint32_t);
+        const char *flat_status = !diagnostic_vs ? "NOT_TRANSLATED" :
+            (flat_user_data.unresolved ? "UNRESOLVED_READ" :
+             (flat_userdata_saved == flat_user_data.words.size() * sizeof(uint32_t)
+                  ? "CAPTURED" : "INCOMPLETE"));
+        fprintf(inputs_manifest,
+                "{\n  \"schema_version\": 1,\n  \"capture_update\": %u,\n"
+                "  \"shader_address\": \"0x%llx\",\n"
+                "  \"flat_user_data\": {\"status\": \"%s\", \"unresolved\": %s, "
+                "\"word_count\": %zu, \"saved_bytes\": %zu, \"file\": \"%s\", "
+                "\"reads\": [",
+                g_draw_capture_updates, (unsigned long long)g_state.vsGpuAddr, flat_status,
+                flat_user_data.unresolved ? "true" : "false", flat_word_count,
+                flat_userdata_saved, flat_userdata_filename);
+        for (size_t i = 0; i < flat_user_data.reads.size(); ++i) {
+            const auto &read = flat_user_data.reads[i];
+            fprintf(inputs_manifest,
+                    "%s{\"user_data_low_register\": %u, \"dword_offset\": %u, "
+                    "\"flattened_slot\": %u, \"guest_address\": \"0x%llx\", "
+                    "\"value\": \"0x%08x\", \"mapped\": %s}",
+                    i ? "," : "", read.user_data_low_register, read.dword_offset,
+                    read.flattened_slot, (unsigned long long)read.guest_address, read.value,
+                    read.mapped ? "true" : "false");
+        }
+        fprintf(inputs_manifest, "]},\n  \"resolved_buffers\": [");
+        for (size_t i = 0; i < captured_resolved_buffer_count; ++i) {
+            const auto &captured = captured_resolved_buffers[i];
+            const auto &resource = captured.resource;
+            fprintf(inputs_manifest,
+                    "%s{\"info_index\": %u, \"msl_index\": %u, "
+                    "\"guest_memory\": %s, \"guest_address\": \"0x%llx\", "
+                    "\"requested_bytes\": %llu, \"saved_bytes\": %zu, \"file\": ",
+                    i ? "," : "", resource.info_index, resource.msl_index,
+                    resource.guest_memory ? "true" : "false",
+                    (unsigned long long)resource.guest_addr,
+                    (unsigned long long)resource.guest_bytes, captured.saved_bytes);
+            if (captured.filename[0]) fprintf(inputs_manifest, "\"%s\"", captured.filename);
+            else fprintf(inputs_manifest, "null");
+            fprintf(inputs_manifest, "}");
+        }
+        fprintf(inputs_manifest,
+                "],\n  \"resolved_vertex_inputs\": {\"status\": \"%s\", \"inputs\": [",
+                !diagnostic_vs ? "NOT_TRANSLATED" :
+                    (resolved_vertex_inputs.empty() ? "NO_INPUTS" :
+                     (captured_vertex_input_count == resolved_vertex_inputs.size() ? "CAPTURED" : "INCOMPLETE")));
+        for (size_t i = 0; i < captured_vertex_input_count; ++i) {
+            const auto &captured = captured_vertex_inputs[i];
+            const auto &input = captured.input;
+            fprintf(inputs_manifest,
+                    "%s{\"location\": %u, \"data_format\": %u, \"num_format\": %u, "
+                    "\"stride\": %u, \"base\": \"0x%llx\", \"num_records\": %u, "
+                    "\"per_instance\": %s, \"input_class\": %u, \"requested_bytes\": %zu, "
+                    "\"saved_bytes\": %zu, \"complete\": %s, \"file\": \"%s\"}",
+                    i ? "," : "", input.location, input.data_format, input.num_format,
+                    input.stride, (unsigned long long)input.base, input.num_records,
+                    input.per_instance ? "true" : "false", input.input_class,
+                    captured.requested_bytes, captured.saved_bytes,
+                    captured.saved_bytes == captured.requested_bytes ? "true" : "false",
+                    captured.filename);
+        }
+        fprintf(inputs_manifest,
+                "]},\n  \"fragment_state\": {\"input_count\": %u, "
+                "\"input_ena\": \"0x%08x\", \"input_addr\": \"0x%08x\", "
+                "\"color_export_formats\": \"0x%08x\", \"z_export_format\": \"0x%08x\", "
+                "\"input_cntl\": [",
+                g_state.fragmentState.input_count, g_state.fragmentState.input_ena,
+                g_state.fragmentState.input_addr,
+                g_state.fragmentState.color_export_formats,
+                g_state.fragmentState.z_export_format);
+        for (size_t i = 0; i < g_state.fragmentState.input_cntl.size(); ++i) {
+            fprintf(inputs_manifest, "%s\"0x%08x\"", i ? "," : "",
+                    g_state.fragmentState.input_cntl[i]);
+        }
+        fprintf(inputs_manifest, "]},\n  \"vs_user_data\": [");
+        for (size_t i = 0; i < 16; ++i) {
+            fprintf(inputs_manifest, "%s%u", i ? "," : "", g_state.vsUserData[i]);
+        }
+        fprintf(inputs_manifest, "]\n}\n");
+        fclose(inputs_manifest);
     }
     fprintf(stderr, "[ps4-gnm-metal] GPU_CAPTURE: draw_largest.json update=%u index_count=%u dcb=%zuB vb=%zuB ib=%zuB cb_candidate=%zuB fetch=%zuB descriptors=%zuB vs=%zuB ps=%zuB; replay not implemented\n",
             g_draw_capture_updates, index_count, dcb_written, vb_written, ib_written, cb_written,
@@ -2608,6 +2980,7 @@ int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
     if (!g_state.initialized) {
         if (ps4_gnm_metal_init(ctx) != 0) return -1;
     }
+    const uint64_t submission_id = ++g_command_buffers_processed_count;
 
     @autoreleasepool {
         for (uint32_t b = 0; b < count; b++) {
@@ -2677,6 +3050,9 @@ int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
                                                                 pc, opcode, payload, payload_dw,
                                                                 indexBase, indexCount, ibBytes);
                                         id<MTLRenderPipelineState> pso = GetOrCreateRenderPipeline(ctx);
+                                        CaptureDrawEvent(submission_id, b, dcb_gpu_addrs[b],
+                                                         dcb_sizes_in_bytes[b], pc, indexBase,
+                                                         indexCount, payload, payload_dw, pso != nil);
                                         [g_state.currentRenderEncoder setRenderPipelineState:pso];
                                         [g_state.currentRenderEncoder setViewport:g_state.viewport];
                                         [g_state.currentRenderEncoder setScissorRect:g_state.scissor];
@@ -2873,6 +3249,7 @@ int32_t ps4_gnm_metal_process_command_buffers(GuestContext *ctx, uint32_t count,
             [g_state.currentCmdBuffer commit];
             g_state.currentCmdBuffer = nil;
         }
+        FlushDrawEventTrace();
     }
 
     return 0;
@@ -2930,6 +3307,14 @@ extern "C" int ps4_gnm_metal_present(GuestContext *ctx, uint64_t addr, uint32_t 
 
         static uint64_t s_present_calls = 0;
         s_present_calls++;
+        static uint32_t s_trace_screenshot_every = [] {
+            const char *value = getenv("PS4_SCREENSHOT_EVERY");
+            if (!value || !value[0]) return 60u;
+            char *end = nullptr;
+            const unsigned long parsed = strtoul(value, &end, 10);
+            return end != value && *end == '\0' && parsed > 0 && parsed <= 3600
+                ? static_cast<uint32_t>(parsed) : 60u;
+        }();
         if (s_present_calls == 1) {
             fprintf(stderr,
                     "[ps4-gnm-metal] presentation source: %s (guest-memory override %s; addr=0x%llx range=%s)\n",
@@ -2996,6 +3381,10 @@ extern "C" int ps4_gnm_metal_present(GuestContext *ctx, uint64_t addr, uint32_t 
         if (g_state.currentCmdBuffer) {
             [g_state.currentCmdBuffer commit];
             g_state.currentCmdBuffer = nil;
+        }
+        FlushDrawEventTrace();
+        if (s_present_calls % s_trace_screenshot_every == 0) {
+            SaveDrawEventSnapshot(s_present_calls);
         }
 
         // Present screenTex without overwriting it with black bytes

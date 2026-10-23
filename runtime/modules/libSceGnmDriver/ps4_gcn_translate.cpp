@@ -11,6 +11,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string_view>
@@ -397,8 +398,11 @@ std::shared_ptr<Program> Translate(Stage stage, u64 code_addr, const u32 *user_d
                 if (binding_index >= info.buffers.size()) {
                     return false;
                 }
-                program->buffers.push_back(
-                    {binding_index, compiler.get_automatic_msl_resource_binding(resource.id)});
+                const u32 msl_index = compiler.get_automatic_msl_resource_binding(resource.id);
+                if (msl_index == std::numeric_limits<u32>::max()) {
+                    continue; // SPIRV-Cross leaves dead entry-point aliases unbound.
+                }
+                program->buffers.push_back({binding_index, msl_index});
             }
             return true;
         };
@@ -431,6 +435,10 @@ std::shared_ptr<Program> Translate(Stage stage, u64 code_addr, const u32 *user_d
             if (range == image_ranges.end()) {
                 return reject("image binding outside info.images");
             }
+            const u32 msl_index = compiler.get_automatic_msl_resource_binding(resource.id);
+            if (msl_index == std::numeric_limits<u32>::max()) {
+                continue; // Ignore image declarations not present in the emitted entry point.
+            }
             const u32 image_index = static_cast<u32>(range - image_ranges.begin());
             if (info.images[image_index].is_written) {
                 return reject("storage images are not translated");
@@ -455,15 +463,17 @@ std::shared_ptr<Program> Translate(Stage stage, u64 code_addr, const u32 *user_d
                 }
                 return reject("only 2D textures are translated");
             }
-            program->images.push_back(
-                {image_index, compiler.get_automatic_msl_resource_binding(resource.id)});
+            program->images.push_back({image_index, msl_index});
         }
         for (const auto &resource : resources.separate_samplers) {
             if (compiler.get_decoration(resource.id, spv::DecorationBinding) < first_sampler_binding) {
                 return reject("sampler binding outside info.samplers");
             }
-            program->samplers.push_back(
-                {ResourceKind::Sampler, compiler.get_automatic_msl_resource_binding(resource.id), 0, 0});
+            const u32 msl_index = compiler.get_automatic_msl_resource_binding(resource.id);
+            if (msl_index == std::numeric_limits<u32>::max()) {
+                continue;
+            }
+            program->samplers.push_back({ResourceKind::Sampler, msl_index, 0, 0});
         }
 
         if (stage == Stage::Vertex) {
@@ -591,6 +601,28 @@ std::vector<InlineBuffer> ResolveInlineBuffers(Program &program, const u32 *user
     return inlines;
 }
 
+FlatUserDataSnapshot CaptureFlatUserData(Program &program, const u32 *user_data) {
+    FillFlatBuffer(program, user_data);
+    const Shader::Info &info = *program.info;
+    FlatUserDataSnapshot snapshot{};
+    snapshot.words = info.flattened_ud_buf;
+    snapshot.unresolved = info.flat_user_data_unresolved;
+    snapshot.reads.reserve(info.flat_user_data_reads.size());
+    for (const auto &read : info.flat_user_data_reads) {
+        const u64 pointer = ((static_cast<u64>(user_data[read.ud_lo + 1]) << 32) |
+                             user_data[read.ud_lo]) & 0xFFFFFFFFFFFFULL;
+        const u64 address = pointer + static_cast<u64>(read.dword_offset) * sizeof(u32);
+        const bool mapped = g_guest.base && address >= kMinGuestAddr &&
+                            address <= g_guest.size && g_guest.size - address >= sizeof(u32);
+        const u32 value = read.slot < info.flattened_ud_buf.size()
+                              ? info.flattened_ud_buf[read.slot]
+                              : 0;
+        snapshot.reads.push_back(
+            {read.ud_lo, read.dword_offset, read.slot, address, value, mapped});
+    }
+    return snapshot;
+}
+
 std::vector<Resource> ResolveBuffers(Program &program, const u32 *user_data) {
     FillFlatBuffer(program, user_data);
     std::vector<Resource> resources;
@@ -604,7 +636,10 @@ std::vector<Resource> ResolveBuffers(Program &program, const u32 *user_data) {
         if (sharp.Valid()) {
             bytes = static_cast<u64>(std::max<u32>(sharp.stride, 1)) * sharp.num_records;
         }
-        resources.push_back({ResourceKind::Buffer, slot.msl_index, sharp.base_address, bytes});
+        resources.push_back({ResourceKind::Buffer, slot.msl_index, sharp.base_address, bytes,
+                             slot.info_index,
+                             program.info->buffers[slot.info_index].buffer_type ==
+                                 Shader::BufferType::Guest});
     }
     return resources;
 }

@@ -32,6 +32,21 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
+def verify_capture_blob(capture: Path, entries: dict[str, dict[str, object]], name: object) -> Path:
+    if not isinstance(name, str) or Path(name).name != name:
+        raise ValueError(f"invalid capture blob name: {name!r}")
+    entry = entries.get(name)
+    path = capture / name
+    if not isinstance(entry, dict) or not path.is_file():
+        raise ValueError(f"capture manifest or blob is missing {name}")
+    size = path.stat().st_size
+    if size > 8 * 1024 * 1024 or entry.get("bytes") != size:
+        raise ValueError(f"capture blob size is invalid for {name}")
+    if entry.get("sha256") != sha256(path):
+        raise ValueError(f"capture blob SHA-256 mismatch for {name}")
+    return path
+
+
 def png_chunk(kind: bytes, payload: bytes) -> bytes:
     return (struct.pack(">I", len(payload)) + kind + payload +
             struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF))
@@ -64,20 +79,68 @@ def main() -> int:
     output = args.output.expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
 
-    for name in ("draw_largest.json", "manifest.json", "draw_largest_vertex.bin",
-                 "draw_largest_index.bin", "resource-validation.json"):
+    for name in ("draw_largest.json", "draw_largest_inputs.json", "manifest.json",
+                 "draw_largest_vertex.bin", "draw_largest_index.bin", "resource-validation.json"):
         if not (capture / name).is_file():
             parser.error(f"capture is missing {name}")
     for name in ("vs.metal", "ps.metal", "vs.spv", "ps.spv"):
         if not (shader_dir / name).is_file():
             parser.error(f"shader directory is missing {name}; run verify_probe.sh first")
 
+    capture_manifest = json.loads((capture / "manifest.json").read_text(encoding="utf-8"))
+    manifest_files = capture_manifest.get("files")
+    if not isinstance(manifest_files, list):
+        parser.error("capture manifest has no bounded file hash list")
+    manifest_entries = {
+        item.get("file"): item for item in manifest_files
+        if isinstance(item, dict) and isinstance(item.get("file"), str)
+    }
+    draw_manifest = json.loads((capture / "draw_largest.json").read_text(encoding="utf-8"))
+    try:
+        verify_capture_blob(capture, manifest_entries, "draw_largest.json")
+        verify_capture_blob(capture, manifest_entries, "draw_largest_inputs.json")
+        verify_capture_blob(capture, manifest_entries, "draw_largest_index.bin")
+    except ValueError as exc:
+        parser.error(str(exc))
+
     resource_report = json.loads((capture / "resource-validation.json").read_text(encoding="utf-8"))
-    if resource_report.get("status") != "PASS" or resource_report.get("matched_count") != 2:
-        parser.error("pinned recompiler must report two exact, complete VS resource matches")
-    for resource in resource_report.get("resources", []):
-        if not resource.get("complete") or resource.get("shader_binding") not in (0, 1):
-            parser.error("captured VS resource binding or byte range is incomplete")
+    expected_resources = resource_report.get("recompiler_guest_resource_count")
+    if (resource_report.get("status") != "PASS" or not isinstance(expected_resources, int) or
+            expected_resources < 1 or
+            resource_report.get("matched_resolved_buffer_count") != expected_resources):
+        parser.error("pinned recompiler must match every guest VS buffer in the captured resolved-buffer set")
+    recompiler_resources = resource_report.get("recompiler_resources", [])
+    if len(recompiler_resources) != expected_resources:
+        parser.error("resource validation report has an incomplete recompiler resource list")
+    bindings = set()
+    for resource in recompiler_resources:
+        binding = resource.get("shader_binding")
+        if (not resource.get("resolved_capture_complete") or
+                not resource.get("resolved_capture_matches") or
+                not isinstance(binding, int) or binding < 0 or binding in bindings):
+            parser.error("captured VS resource binding or byte range is incomplete/ambiguous")
+        bindings.add(binding)
+
+    inputs = json.loads((capture / "draw_largest_inputs.json").read_text(encoding="utf-8"))
+    vertex_inputs = inputs.get("resolved_vertex_inputs", {})
+    captured_vertex_inputs = vertex_inputs.get("inputs", [])
+    if (inputs.get("capture_update") != draw_manifest.get("capture_update") or
+            inputs.get("shader_address") != draw_manifest.get("shaders", {}).get("vs_address") or
+            vertex_inputs.get("status") != "CAPTURED" or not captured_vertex_inputs or
+            any(not item.get("complete") or not item.get("file") for item in captured_vertex_inputs)):
+        parser.error("capture lacks complete, draw-matched resolved V# vertex inputs")
+    resolved_buffers = inputs.get("resolved_buffers", [])
+    if not isinstance(resolved_buffers, list):
+        parser.error("capture resolved-buffer set is malformed")
+    try:
+        for item in captured_vertex_inputs:
+            verify_capture_blob(capture, manifest_entries, item.get("file"))
+        for item in resolved_buffers:
+            if not item.get("guest_memory") or item.get("file") is None:
+                parser.error("replay currently requires every VS buffer to be a captured guest-memory range")
+            verify_capture_blob(capture, manifest_entries, item.get("file"))
+    except ValueError as exc:
+        parser.error(str(exc))
 
     geometry_report_path = output / "geometry-inputs.json"
     geometry = subprocess.run(
@@ -107,6 +170,8 @@ def main() -> int:
             return compile_result.returncode
         execution_dirs = [temporary_path / f"execution_{index + 1}" for index in range(args.runs)]
         for execution_dir in execution_dirs:
+            execution_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(geometry_report_path, execution_dir / "geometry-inputs.json")
             replay = subprocess.run(
                 [str(binary), str(capture), str(shader_dir), str(execution_dir)],
                 check=False, timeout=60,

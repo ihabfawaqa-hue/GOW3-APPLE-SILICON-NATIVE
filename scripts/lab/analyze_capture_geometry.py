@@ -302,13 +302,14 @@ def analyze(capture: Path) -> dict[str, Any]:
     _require(seen == set(ATTRIBUTE_FILES), "capture does not contain attributes 0, 1, and 2")
 
     position = next(attr for attr in decoded if attr["index"] == 0)
-    _require(position["guest_address"] == f"0x{_hex_address(vb_info.get('address'), 'vertex_buffer.address'):x}",
-             "legacy vertex_buffer address disagrees with descriptor 0")
-    _require(position["stride"] == vb_info.get("stride") and
-             position["records"] == vb_info.get("records"),
-             "legacy vertex_buffer stride/count disagree with descriptor 0")
-    _require(blobs["draw_largest_vertex.bin"] == blobs[ATTRIBUTE_FILES[0]],
-             "legacy vertex capture is not byte-identical to descriptor 0")
+    # draw_largest_vertex.bin is an older dynamic-buffer hint from the Metal adapter. It is
+    # independent of the V# descriptor table decoded above, so disagreement is diagnostic
+    # evidence and must not invalidate the descriptor-backed position input audit.
+    legacy_vertex_matches_position = (
+        vb_info.get("address") == position["guest_address"] and
+        vb_info.get("stride") == position["stride"] and
+        vb_info.get("records") == position["records"] and
+        blobs["draw_largest_vertex.bin"] == blobs[ATTRIBUTE_FILES[0]])
 
     # AmdGpu::IndexType in the pinned Liverpool definitions: Index16=0, Index32=1.
     # This is captured parser state; the selected DCB need not contain a new INDEX_TYPE packet.
@@ -373,6 +374,13 @@ def analyze(capture: Path) -> dict[str, Any]:
             "triangle_list_count": index_count // 3 if primitive == 4 and index_count % 3 == 0 else None,
         },
         "attributes": sorted(decoded, key=lambda attr: attr["index"]),
+        "legacy_vertex_buffer_hint": {
+            "matches_position_descriptor_capture": legacy_vertex_matches_position,
+            "address": vb_info.get("address"),
+            "stride": vb_info.get("stride"),
+            "records": vb_info.get("records"),
+            "role": "legacy adapter hint; not the authoritative descriptor-backed input",
+        },
         "vs_buffer_resources": verified_shader_resources,
         "vs_buffer_resource_bytes_complete": all(r["complete"] for r in verified_shader_resources),
         "position_input": {

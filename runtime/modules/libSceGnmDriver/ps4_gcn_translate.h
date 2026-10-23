@@ -54,6 +54,8 @@ struct Resource {
     uint32_t msl_index; // [[buffer(n)]], [[texture(n)]] or [[sampler(n)]] in the MSL
     uint64_t guest_addr; // Buffers only
     uint64_t guest_bytes; // Buffers only
+    uint32_t info_index = UINT32_MAX; // recompiler resource index; buffers only
+    bool guest_memory = false; // false for translator-owned buffers such as flat user data
 };
 
 struct Program;
@@ -89,9 +91,27 @@ struct InlineBuffer {
     std::vector<uint8_t> bytes;
 };
 
+struct FlatUserDataRead {
+    uint32_t user_data_low_register;
+    uint32_t dword_offset;
+    uint32_t flattened_slot;
+    uint64_t guest_address;
+    uint32_t value;
+    bool mapped;
+};
+
+struct FlatUserDataSnapshot {
+    std::vector<uint32_t> words;
+    std::vector<FlatUserDataRead> reads;
+    bool unresolved;
+};
+
 // The flattened user-data buffer (constant reads from user-data pointers), filled from guest
 // memory for this draw.
 std::vector<InlineBuffer> ResolveInlineBuffers(Program &program, const uint32_t *user_data);
+
+// Resolve the exact flattened user-data contents used by the shader for one draw.
+FlatUserDataSnapshot CaptureFlatUserData(Program &program, const uint32_t *user_data);
 
 // Diagnostic: the MSL vertex input struct of a vertex stage.
 std::string DebugInputStruct(const Program &program);

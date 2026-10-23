@@ -144,6 +144,20 @@ def main() -> int:
         assert report["vs_buffer_resources"][0]["guest_address"] == "0x3000"
         assert report["screen_space_geometry"].startswith("NOT_TESTED")
 
+        # The legacy adapter's selected buffer can be independent from the descriptor-table
+        # position input. It remains visible as a mismatch but must not veto raw descriptor
+        # decoding and index-range validation.
+        legacy_hint = root / "legacy-hint-mismatch"
+        _fixture(legacy_hint)
+        draw_path = legacy_hint / "draw_largest.json"
+        draw = json.loads(draw_path.read_text())
+        draw["vertex_buffer"].update({"address": "0x9000", "stride": 8, "records": 3})
+        draw_path.write_text(json.dumps(draw), encoding="utf-8")
+        result = _run(legacy_hint)
+        assert result.returncode == 0, result.stdout + result.stderr
+        report = json.loads(result.stdout)
+        assert not report["legacy_vertex_buffer_hint"]["matches_position_descriptor_capture"]
+
         bad_index = root / "bad-index"
         _, hashes = _fixture(bad_index)
         (bad_index / "draw_largest_index.bin").write_bytes(struct.pack("<3H", 0, 1, 3))

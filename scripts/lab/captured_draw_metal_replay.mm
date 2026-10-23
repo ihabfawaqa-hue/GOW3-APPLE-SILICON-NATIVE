@@ -60,14 +60,62 @@ id<MTLLibrary> CompileLibrary(id<MTLDevice> device, NSString *path, NSError **er
     return [device newLibraryWithSource:source options:options error:error];
 }
 
-NSDictionary *ResourceForBinding(NSDictionary *report, uint64_t binding) {
-    NSArray *resources = report[@"resources"];
-    for (id value in resources) {
-        if (![value isKindOfClass:[NSDictionary class]]) continue;
-        NSDictionary *resource = value;
-        if (Number(resource, @"shader_binding", UINT64_MAX) == binding) return resource;
+uint64_t HexNumber(id value, uint64_t fallback = 0) {
+    if (![value respondsToSelector:@selector(description)]) return fallback;
+    const char *text = [[value description] UTF8String];
+    if (!text || !text[0]) return fallback;
+    char *end = nullptr;
+    const unsigned long long parsed = strtoull(text, &end, 0);
+    return end != text && *end == '\0' ? static_cast<uint64_t>(parsed) : fallback;
+}
+
+MTLVertexFormat GcnVertexFormat(uint64_t dataFormat, uint64_t numberFormat,
+                               uint64_t inputClass) {
+    const bool isInt = inputClass != 0;
+    const bool isSigned = inputClass == 2 || numberFormat == 1 || numberFormat == 3 ||
+                          numberFormat == 5 || numberFormat == 6;
+    const bool normalized = !isInt &&
+        (numberFormat == 0 || numberFormat == 1 || numberFormat == 6);
+    if (dataFormat == 1 || dataFormat == 3 || dataFormat == 10) {
+        const NSUInteger count = dataFormat == 1 ? 1 : (dataFormat == 3 ? 2 : 4);
+        if (numberFormat == 7 && !isInt) return MTLVertexFormatInvalid;
+        if (normalized) {
+            if (isSigned) return count == 1 ? MTLVertexFormatCharNormalized
+                : count == 2 ? MTLVertexFormatChar2Normalized : MTLVertexFormatChar4Normalized;
+            return count == 1 ? MTLVertexFormatUCharNormalized
+                : count == 2 ? MTLVertexFormatUChar2Normalized : MTLVertexFormatUChar4Normalized;
+        }
+        if (isSigned) return count == 1 ? MTLVertexFormatChar
+            : count == 2 ? MTLVertexFormatChar2 : MTLVertexFormatChar4;
+        return count == 1 ? MTLVertexFormatUChar
+            : count == 2 ? MTLVertexFormatUChar2 : MTLVertexFormatUChar4;
     }
-    return nil;
+    if (dataFormat == 2 || dataFormat == 5 || dataFormat == 12) {
+        const NSUInteger count = dataFormat == 2 ? 1 : (dataFormat == 5 ? 2 : 4);
+        if (numberFormat == 7 && !isInt) return count == 1 ? MTLVertexFormatHalf
+            : count == 2 ? MTLVertexFormatHalf2 : MTLVertexFormatHalf4;
+        if (normalized) {
+            if (isSigned) return count == 1 ? MTLVertexFormatShortNormalized
+                : count == 2 ? MTLVertexFormatShort2Normalized : MTLVertexFormatShort4Normalized;
+            return count == 1 ? MTLVertexFormatUShortNormalized
+                : count == 2 ? MTLVertexFormatUShort2Normalized : MTLVertexFormatUShort4Normalized;
+        }
+        if (isSigned) return count == 1 ? MTLVertexFormatShort
+            : count == 2 ? MTLVertexFormatShort2 : MTLVertexFormatShort4;
+        return count == 1 ? MTLVertexFormatUShort
+            : count == 2 ? MTLVertexFormatUShort2 : MTLVertexFormatUShort4;
+    }
+    if (dataFormat == 4 || dataFormat == 11 || dataFormat == 13 || dataFormat == 14) {
+        const NSUInteger count = dataFormat == 4 ? 1 : (dataFormat == 11 ? 2 :
+                                   (dataFormat == 13 ? 3 : 4));
+        if (inputClass == 1) return count == 1 ? MTLVertexFormatUInt
+            : count == 2 ? MTLVertexFormatUInt2 : count == 3 ? MTLVertexFormatUInt3 : MTLVertexFormatUInt4;
+        if (inputClass == 2) return count == 1 ? MTLVertexFormatInt
+            : count == 2 ? MTLVertexFormatInt2 : count == 3 ? MTLVertexFormatInt3 : MTLVertexFormatInt4;
+        return count == 1 ? MTLVertexFormatFloat
+            : count == 2 ? MTLVertexFormatFloat2 : count == 3 ? MTLVertexFormatFloat3 : MTLVertexFormatFloat4;
+    }
+    return MTLVertexFormatInvalid;
 }
 
 int Fail(NSString *stage, NSError *error) {
@@ -95,34 +143,28 @@ int main(int argc, const char *argv[]) {
 
         NSDictionary *drawRoot = ReadJson(Join(captureDir, @"draw_largest.json"), &error);
         if (![drawRoot isKindOfClass:[NSDictionary class]]) return Fail(@"read draw manifest", error);
+        NSDictionary *inputsRoot = ReadJson(Join(captureDir, @"draw_largest_inputs.json"), &error);
+        if (![inputsRoot isKindOfClass:[NSDictionary class]]) return Fail(@"read captured shader inputs", error);
         NSDictionary *draw = drawRoot[@"draw"];
-        NSDictionary *vertex = drawRoot[@"vertex_buffer"];
         NSDictionary *viewport = drawRoot[@"viewport"];
         NSDictionary *scissor = drawRoot[@"scissor"];
-        NSArray *attributes = drawRoot[@"fetch_attributes"];
+        NSDictionary *vertexInputRoot = inputsRoot[@"resolved_vertex_inputs"];
+        NSArray *capturedVertexInputs = vertexInputRoot[@"inputs"];
+        NSArray *capturedShaderBuffers = inputsRoot[@"resolved_buffers"];
         if (![draw isKindOfClass:[NSDictionary class]] ||
-            ![vertex isKindOfClass:[NSDictionary class]] ||
             ![viewport isKindOfClass:[NSDictionary class]] ||
-            ![scissor isKindOfClass:[NSDictionary class]] || attributes.count != 3) {
-            fprintf(stderr, "captured-draw-replay: capture lacks draw, vertex, viewport, or scissor state\n");
+            ![scissor isKindOfClass:[NSDictionary class]] ||
+            ![vertexInputRoot[@"status"] isEqual:@"CAPTURED"] ||
+            ![capturedVertexInputs isKindOfClass:[NSArray class]] || capturedVertexInputs.count == 0 ||
+            capturedVertexInputs.count > 8 ||
+            ![capturedShaderBuffers isKindOfClass:[NSArray class]]) {
+            fprintf(stderr, "captured-draw-replay: capture lacks complete translated V# inputs or draw state\n");
             return 1;
         }
-        const uint64_t vertexAddress = strtoull([vertex[@"address"] description].UTF8String, nullptr, 0);
-        const uint64_t expectedOffsets[] = {0, 28, 32};
-        const uint64_t expectedFormats[] = {13, 10, 12};
-        const uint64_t expectedNumbers[] = {7, 0, 5};
-        for (NSUInteger index = 0; index < 3; ++index) {
-            NSDictionary *attribute = attributes[index];
-            const uint64_t address = strtoull([attribute[@"address"] description].UTF8String, nullptr, 0);
-            if (Number(attribute, @"index", UINT64_MAX) != index ||
-                address != vertexAddress + expectedOffsets[index] ||
-                Number(attribute, @"stride") != 40 ||
-                Number(attribute, @"data_format") != expectedFormats[index] ||
-                Number(attribute, @"number_format") != expectedNumbers[index]) {
-                fprintf(stderr, "captured-draw-replay: unsupported or inconsistent vertex attribute %lu\n",
-                        static_cast<unsigned long>(index));
-                return 1;
-            }
+        if (Number(inputsRoot, @"capture_update", UINT64_MAX) !=
+            Number(drawRoot, @"capture_update", UINT64_MAX)) {
+            fprintf(stderr, "captured-draw-replay: shader-input sidecar belongs to another draw update\n");
+            return 1;
         }
         NSDictionary *resourceReport = ReadJson(Join(captureDir, @"resource-validation.json"), &error);
         if (![resourceReport isKindOfClass:[NSDictionary class]] ||
@@ -131,46 +173,60 @@ int main(int argc, const char *argv[]) {
             return 1;
         }
 
-        std::vector<uint8_t> vertexBytes, indexBytes, resource0Bytes, resource1Bytes;
-        std::vector<uint8_t> vsBytes, psBytes;
-        if (!ReadBytes(Join(captureDir, @"draw_largest_vertex.bin"), &vertexBytes) ||
-            !ReadBytes(Join(captureDir, @"draw_largest_index.bin"), &indexBytes) ||
-            !ReadBytes(Join(shaderDir, @"vs.metal"), &vsBytes) ||
-            !ReadBytes(Join(shaderDir, @"ps.metal"), &psBytes)) {
-            fprintf(stderr, "captured-draw-replay: missing or empty vertex, index, or MSL input\n");
-            return 1;
+        struct InputInfo {
+            uint64_t location;
+            uint64_t dataFormat;
+            uint64_t numberFormat;
+            uint64_t stride;
+            uint64_t base;
+            uint64_t records;
+            uint64_t inputClass;
+            bool perInstance;
+            std::vector<uint8_t> bytes;
+        };
+        std::vector<InputInfo> vertexInputs;
+        bool locations[8] = {};
+        for (id value in capturedVertexInputs) {
+            if (![value isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *item = value;
+            const uint64_t location = Number(item, @"location", UINT64_MAX);
+            const uint64_t base = HexNumber(item[@"base"], UINT64_MAX);
+            const uint64_t stride = Number(item, @"stride");
+            const uint64_t records = Number(item, @"num_records");
+            const uint64_t requested = Number(item, @"requested_bytes");
+            const uint64_t saved = Number(item, @"saved_bytes");
+            NSString *filename = item[@"file"];
+            if (location >= 8 || locations[location] || base < 0x10000 || stride == 0 ||
+                records == 0 || records > UINT64_MAX / stride || requested != stride * records ||
+                saved != requested || ![item[@"complete"] boolValue] ||
+                ![filename isKindOfClass:[NSString class]] ||
+                ![[filename lastPathComponent] isEqualToString:filename]) {
+                fprintf(stderr, "captured-draw-replay: incomplete or unsafe resolved vertex input\n");
+                return 1;
+            }
+            InputInfo input{location, Number(item, @"data_format"), Number(item, @"num_format"),
+                            stride, base, records, Number(item, @"input_class"),
+                            [item[@"per_instance"] boolValue], {}};
+            if (!ReadBytes(Join(captureDir, filename), &input.bytes) || input.bytes.size() != saved) {
+                fprintf(stderr, "captured-draw-replay: resolved vertex input bytes do not match the sidecar\n");
+                return 1;
+            }
+            locations[location] = true;
+            vertexInputs.push_back(std::move(input));
         }
-        NSDictionary *resource0 = ResourceForBinding(resourceReport, 0);
-        NSDictionary *resource1 = ResourceForBinding(resourceReport, 1);
-        if (resource0 == nil || resource1 == nil ||
-            ![[resource0 objectForKey:@"complete"] boolValue] ||
-            ![[resource1 objectForKey:@"complete"] boolValue]) {
-            fprintf(stderr, "captured-draw-replay: expected two complete shader buffers at bindings 0 and 1\n");
-            return 1;
-        }
-        NSString *resource0File = [NSString stringWithFormat:@"draw_largest_vs_buffer_slot%llu.bin",
-                                   static_cast<unsigned long long>(Number(resource0, @"slot"))];
-        NSString *resource1File = [NSString stringWithFormat:@"draw_largest_vs_buffer_slot%llu.bin",
-                                   static_cast<unsigned long long>(Number(resource1, @"slot"))];
-        if (!ReadBytes(Join(captureDir, resource0File), &resource0Bytes) ||
-            !ReadBytes(Join(captureDir, resource1File), &resource1Bytes) ||
-            resource0Bytes.size() != Number(resource0, @"saved_bytes") ||
-            resource1Bytes.size() != Number(resource1, @"saved_bytes")) {
-            fprintf(stderr, "captured-draw-replay: shader buffer byte count disagrees with its validation report\n");
+        std::sort(vertexInputs.begin(), vertexInputs.end(),
+                  [](const InputInfo &left, const InputInfo &right) { return left.location < right.location; });
+        if (vertexInputs.size() != capturedVertexInputs.count) {
+            fprintf(stderr, "captured-draw-replay: sidecar contains a non-object vertex input\n");
             return 1;
         }
 
-        const uint64_t indexCount = Number(draw, @"index_count");
-        const uint64_t indexBytesRequired = Number(draw, @"index_bytes");
-        const uint64_t stride = Number(vertex, @"stride");
-        const uint64_t records = Number(vertex, @"records");
-        const uint64_t width = static_cast<uint64_t>(Real(viewport, @"width"));
-        const uint64_t height = static_cast<uint64_t>(Real(viewport, @"height"));
-        if (indexCount == 0 || indexCount > UINT32_MAX || indexBytesRequired != indexCount * 2 ||
-            indexBytes.size() < indexBytesRequired || stride != 40 || records * stride > vertexBytes.size() ||
-            width == 0 || height == 0 || width > 4096 || height > 4096 ||
-            Number(draw, @"index_type") != 0) {
-            fprintf(stderr, "captured-draw-replay: draw ranges or supported input formats are invalid\n");
+        std::vector<uint8_t> indexBytes;
+        std::vector<uint8_t> vsBytes, psBytes;
+        if (!ReadBytes(Join(captureDir, @"draw_largest_index.bin"), &indexBytes) ||
+            !ReadBytes(Join(shaderDir, @"vs.metal"), &vsBytes) ||
+            !ReadBytes(Join(shaderDir, @"ps.metal"), &psBytes)) {
+            fprintf(stderr, "captured-draw-replay: missing or empty vertex, index, or MSL input\n");
             return 1;
         }
 
@@ -179,6 +235,111 @@ int main(int argc, const char *argv[]) {
             fprintf(stderr, "captured-draw-replay: no Metal device\n");
             return 1;
         }
+        id<MTLBuffer> shaderBuffers[32] = {};
+        NSMutableArray *shaderBindingReport = [NSMutableArray array];
+        NSArray *recompilerResources = resourceReport[@"recompiler_resources"];
+        for (id value in capturedShaderBuffers) {
+            if (![value isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *item = value;
+            const uint64_t infoIndex = Number(item, @"info_index", UINT64_MAX);
+            const uint64_t mslIndex = Number(item, @"msl_index", UINT64_MAX);
+            const uint64_t guestAddress = HexNumber(item[@"guest_address"], UINT64_MAX);
+            const uint64_t requested = Number(item, @"requested_bytes");
+            const uint64_t saved = Number(item, @"saved_bytes");
+            NSString *filename = item[@"file"];
+            NSDictionary *matched = nil;
+            for (id candidate in recompilerResources) {
+                if ([candidate isKindOfClass:[NSDictionary class]] &&
+                    Number(candidate, @"info_index", UINT64_MAX) == infoIndex) {
+                    matched = candidate;
+                    break;
+                }
+            }
+            if (mslIndex >= 32 || shaderBuffers[mslIndex] != nil ||
+                ![item[@"guest_memory"] boolValue] || guestAddress < 0x10000 ||
+                requested == 0 || saved != requested ||
+                ![filename isKindOfClass:[NSString class]] ||
+                ![[filename lastPathComponent] isEqualToString:filename] || matched == nil ||
+                Number(matched, @"shader_binding", UINT64_MAX) != mslIndex ||
+                HexNumber(matched[@"guest_address"], UINT64_MAX) != guestAddress ||
+                ![matched[@"resolved_capture_complete"] boolValue] ||
+                ![matched[@"resolved_capture_matches"] boolValue]) {
+                fprintf(stderr, "captured-draw-replay: unresolved, mismatched, or unsupported VS resource binding\n");
+                return 1;
+            }
+            std::vector<uint8_t> bytes;
+            if (!ReadBytes(Join(captureDir, filename), &bytes) || bytes.size() != saved) {
+                fprintf(stderr, "captured-draw-replay: resolved VS resource byte count mismatch\n");
+                return 1;
+            }
+            shaderBuffers[mslIndex] = NewBuffer(device, bytes,
+                [NSString stringWithFormat:@"captured VS guest buffer MSL %llu",
+                 static_cast<unsigned long long>(mslIndex)]);
+            if (shaderBuffers[mslIndex] == nil) {
+                fprintf(stderr, "captured-draw-replay: Metal allocation failed for VS resource\n");
+                return 1;
+            }
+            [shaderBindingReport addObject:@{@"msl_index": @(mslIndex),
+                                             @"info_index": @(infoIndex),
+                                             @"guest_address": item[@"guest_address"],
+                                             @"bytes": @(saved)}];
+        }
+        if (shaderBindingReport.count != Number(resourceReport, @"recompiler_guest_resource_count")) {
+            fprintf(stderr, "captured-draw-replay: not all recompiler guest resources were bound\n");
+            return 1;
+        }
+
+        const uint64_t indexCount = Number(draw, @"index_count");
+        const uint64_t indexBytesRequired = Number(draw, @"index_bytes");
+        const uint64_t width = static_cast<uint64_t>(Real(viewport, @"width"));
+        const uint64_t height = static_cast<uint64_t>(Real(viewport, @"height"));
+        if (indexCount == 0 || indexCount > UINT32_MAX || indexBytesRequired != indexCount * 2 ||
+            indexBytes.size() < indexBytesRequired ||
+            width == 0 || height == 0 || width > 4096 || height > 4096 ||
+            Number(draw, @"index_type") != 0) {
+            fprintf(stderr, "captured-draw-replay: draw ranges or supported input formats are invalid\n");
+            return 1;
+        }
+        NSDictionary *geometry = ReadJson(Join(outputDir, @"geometry-inputs.json"), &error);
+        NSDictionary *geometryDraw = [geometry isKindOfClass:[NSDictionary class]] ? geometry[@"draw"] : nil;
+        if (![geometryDraw isKindOfClass:[NSDictionary class]]) {
+            fprintf(stderr, "captured-draw-replay: geometry audit does not contain a decoded base vertex\n");
+            return 1;
+        }
+        const int64_t baseVertex = static_cast<int64_t>([geometryDraw[@"base_vertex"] longLongValue]);
+        for (uint64_t index = 0; index < indexCount; ++index) {
+            uint16_t capturedIndex = 0;
+            std::memcpy(&capturedIndex, indexBytes.data() + index * sizeof(capturedIndex), sizeof(capturedIndex));
+            const int64_t effectiveIndex = static_cast<int64_t>(capturedIndex) + baseVertex;
+            if (effectiveIndex < 0) {
+                fprintf(stderr, "captured-draw-replay: base vertex produces a negative V# index\n");
+                return 1;
+            }
+            for (const auto &input : vertexInputs) {
+                if (!input.perInstance && static_cast<uint64_t>(effectiveIndex) >= input.records) {
+                    fprintf(stderr, "captured-draw-replay: index %lld exceeds captured V# location %llu (%llu records)\n",
+                            static_cast<long long>(effectiveIndex),
+                            static_cast<unsigned long long>(input.location),
+                            static_cast<unsigned long long>(input.records));
+                    return 1;
+                }
+            }
+        }
+
+        MTLScissorRect metalScissor = {
+            static_cast<NSUInteger>(Number(scissor, @"x")),
+            static_cast<NSUInteger>(Number(scissor, @"y")),
+            static_cast<NSUInteger>(Number(scissor, @"width")),
+            static_cast<NSUInteger>(Number(scissor, @"height")),
+        };
+        if (metalScissor.width == 0 || metalScissor.height == 0 ||
+            metalScissor.x > width || metalScissor.y > height ||
+            metalScissor.width > width - metalScissor.x ||
+            metalScissor.height > height - metalScissor.y) {
+            fprintf(stderr, "captured-draw-replay: scissor is outside the captured target\n");
+            return 1;
+        }
+
         NSError *vsError = nil;
         NSError *psError = nil;
         id<MTLLibrary> vsLibrary = CompileLibrary(device, Join(shaderDir, @"vs.metal"), &vsError);
@@ -193,18 +354,46 @@ int main(int argc, const char *argv[]) {
         }
 
         MTLVertexDescriptor *vertexDescriptor = [MTLVertexDescriptor vertexDescriptor];
-        vertexDescriptor.attributes[0].format = MTLVertexFormatFloat3;
-        vertexDescriptor.attributes[0].offset = 0;
-        vertexDescriptor.attributes[0].bufferIndex = 2;
-        vertexDescriptor.attributes[1].format = MTLVertexFormatUChar4Normalized;
-        vertexDescriptor.attributes[1].offset = 28;
-        vertexDescriptor.attributes[1].bufferIndex = 2;
-        vertexDescriptor.attributes[2].format = MTLVertexFormatShort4;
-        vertexDescriptor.attributes[2].offset = 32;
-        vertexDescriptor.attributes[2].bufferIndex = 2;
-        vertexDescriptor.layouts[2].stride = static_cast<NSUInteger>(stride);
-        vertexDescriptor.layouts[2].stepFunction = MTLVertexStepFunctionPerVertex;
-        vertexDescriptor.layouts[2].stepRate = 1;
+        id<MTLBuffer> vertexInputBuffers[8] = {};
+        NSMutableArray *vertexInputReport = [NSMutableArray array];
+        for (const auto &input : vertexInputs) {
+            const MTLVertexFormat format = GcnVertexFormat(input.dataFormat,
+                                                           input.numberFormat,
+                                                           input.inputClass);
+            if (format == MTLVertexFormatInvalid) {
+                fprintf(stderr, "captured-draw-replay: unsupported captured V# format at location %llu (dfmt=%llu nfmt=%llu class=%llu)\n",
+                        static_cast<unsigned long long>(input.location),
+                        static_cast<unsigned long long>(input.dataFormat),
+                        static_cast<unsigned long long>(input.numberFormat),
+                        static_cast<unsigned long long>(input.inputClass));
+                return 1;
+            }
+            const NSUInteger location = static_cast<NSUInteger>(input.location);
+            const NSUInteger layout = 16 + location;
+            vertexDescriptor.attributes[location].format = format;
+            vertexDescriptor.attributes[location].offset = 0;
+            vertexDescriptor.attributes[location].bufferIndex = layout;
+            vertexDescriptor.layouts[layout].stride = static_cast<NSUInteger>(input.stride);
+            vertexDescriptor.layouts[layout].stepFunction = input.perInstance
+                ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+            vertexDescriptor.layouts[layout].stepRate = 1;
+            vertexInputBuffers[location] = NewBuffer(device, input.bytes,
+                [NSString stringWithFormat:@"captured V# input location %llu",
+                 static_cast<unsigned long long>(input.location)]);
+            if (vertexInputBuffers[location] == nil) {
+                fprintf(stderr, "captured-draw-replay: Metal allocation failed for resolved V# input\n");
+                return 1;
+            }
+            [vertexInputReport addObject:@{@"location": @(input.location),
+                                           @"guest_address": [NSString stringWithFormat:@"0x%llx",
+                                               static_cast<unsigned long long>(input.base)],
+                                           @"data_format": @(input.dataFormat),
+                                           @"number_format": @(input.numberFormat),
+                                           @"input_class": @(input.inputClass),
+                                           @"stride": @(input.stride),
+                                           @"records": @(input.records),
+                                           @"bytes": @(input.bytes.size())}];
+        }
 
         MTLRenderPipelineDescriptor *pipelineDescriptor = [MTLRenderPipelineDescriptor new];
         pipelineDescriptor.label = @"GoW3 captured draw diagnostic replay";
@@ -223,11 +412,8 @@ int main(int argc, const char *argv[]) {
         textureDescriptor.usage = MTLTextureUsageRenderTarget;
         id<MTLTexture> target = [device newTextureWithDescriptor:textureDescriptor];
         target.label = @"GoW3 captured draw diagnostic target";
-        id<MTLBuffer> vertexBuffer = NewBuffer(device, vertexBytes, @"captured Liverpool vertex records");
         id<MTLBuffer> indexBuffer = NewBuffer(device, indexBytes, @"captured Index16 stream");
-        id<MTLBuffer> shaderBuffer0 = NewBuffer(device, resource0Bytes, @"captured VS guest buffer binding 0");
-        id<MTLBuffer> shaderBuffer1 = NewBuffer(device, resource1Bytes, @"captured VS guest buffer binding 1");
-        if (target == nil || vertexBuffer == nil || indexBuffer == nil || shaderBuffer0 == nil || shaderBuffer1 == nil) {
+        if (target == nil || indexBuffer == nil) {
             fprintf(stderr, "captured-draw-replay: Metal allocation failed\n");
             return 1;
         }
@@ -242,25 +428,19 @@ int main(int argc, const char *argv[]) {
         command.label = @"GoW3 captured draw diagnostic command";
         id<MTLRenderCommandEncoder> encoder = [command renderCommandEncoderWithDescriptor:pass];
         [encoder setRenderPipelineState:pipeline];
-        [encoder setVertexBuffer:shaderBuffer0 offset:0 atIndex:0];
-        [encoder setVertexBuffer:shaderBuffer1 offset:0 atIndex:1];
-        [encoder setVertexBuffer:vertexBuffer offset:0 atIndex:2];
+        for (NSUInteger index = 0; index < 32; ++index) {
+            if (shaderBuffers[index] != nil) [encoder setVertexBuffer:shaderBuffers[index] offset:0 atIndex:index];
+        }
+        for (NSUInteger location = 0; location < 8; ++location) {
+            if (vertexInputBuffers[location] != nil) {
+                [encoder setVertexBuffer:vertexInputBuffers[location] offset:0 atIndex:16 + location];
+            }
+        }
         MTLViewport metalViewport = {
             Real(viewport, @"x"), Real(viewport, @"y"), Real(viewport, @"width"), Real(viewport, @"height"),
             Real(viewport, @"znear"), Real(viewport, @"zfar", 1.0),
         };
         [encoder setViewport:metalViewport];
-        MTLScissorRect metalScissor = {
-            static_cast<NSUInteger>(Number(scissor, @"x")),
-            static_cast<NSUInteger>(Number(scissor, @"y")),
-            std::min<NSUInteger>(static_cast<NSUInteger>(Number(scissor, @"width")), static_cast<NSUInteger>(width)),
-            std::min<NSUInteger>(static_cast<NSUInteger>(Number(scissor, @"height")), static_cast<NSUInteger>(height)),
-        };
-        if (metalScissor.width == 0 || metalScissor.height == 0 ||
-            metalScissor.x + metalScissor.width > width || metalScissor.y + metalScissor.height > height) {
-            fprintf(stderr, "captured-draw-replay: scissor is outside the captured target\n");
-            return 1;
-        }
         [encoder setScissorRect:metalScissor];
         [encoder setTriangleFillMode:MTLTriangleFillModeFill];
         [encoder setCullMode:MTLCullModeNone];
@@ -269,7 +449,10 @@ int main(int argc, const char *argv[]) {
                             indexCount:static_cast<NSUInteger>(indexCount)
                              indexType:MTLIndexTypeUInt16
                            indexBuffer:indexBuffer
-                     indexBufferOffset:0];
+                     indexBufferOffset:0
+                        instanceCount:1
+                           baseVertex:static_cast<NSInteger>(baseVertex)
+                         baseInstance:0];
         [encoder endEncoding];
         [command commit];
         [command waitUntilCompleted];
@@ -306,13 +489,13 @@ int main(int argc, const char *argv[]) {
 
         NSDictionary *result = @{
             @"status": @"EXECUTED",
-            @"scope": @"single captured indexed draw; exact translated vertex and fragment shaders; captured index, vertex and VS resource bytes",
-            @"limitations": @[@"no guest depth/stencil attachment", @"no guest blend state", @"no texture sampling or multipass composition", @"constant-white fragment shader for this captured program", @"diagnostic Metal replay, not the production renderer"],
+            @"scope": @"single captured indexed draw; translated VS/PS, all captured resolved V# inputs, guest VS buffers, indices, viewport and scissor",
+            @"limitations": @[@"no guest depth/stencil attachment", @"no guest blend state", @"no texture bindings or multipass composition", @"diagnostic Metal replay, not the production renderer"],
             @"device": device.name ?: @"unknown",
             @"width": @(width), @"height": @(height),
-            @"index_count": @(indexCount), @"vertex_stride": @(stride), @"vertex_records": @(records),
-            @"shader_buffer_bindings": @[@{@"binding": @0, @"guest_address": resource0[@"guest_address"], @"bytes": @(resource0Bytes.size())},
-                                         @{@"binding": @1, @"guest_address": resource1[@"guest_address"], @"bytes": @(resource1Bytes.size())}],
+            @"index_count": @(indexCount), @"base_vertex": @(baseVertex),
+            @"vertex_input_bindings": vertexInputReport,
+            @"shader_buffer_bindings": shaderBindingReport,
             @"nonclear_pixel_count": @(nonclear),
             @"nonclear_bounds": nonclear ? @{@"min_x": @(minX), @"min_y": @(minY), @"max_x": @(maxX), @"max_y": @(maxY)} : @{},
         };

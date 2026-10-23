@@ -60,11 +60,20 @@ typedef struct RecompGuestMemoryLease {
 bool recomp_guest_memory_acquire(GuestContext *ctx, uint64_t guest_addr,
                                  size_t size, int access,
                                  RecompGuestMemoryLease *lease);
+// GPU access validates that guest memory is committed and within the process
+// mapping, but intentionally ignores the guest CPU's logical page permissions.
+bool recomp_guest_gpu_memory_acquire(GuestContext *ctx, uint64_t guest_addr,
+                                     size_t size, int access,
+                                     RecompGuestMemoryLease *lease);
 void recomp_guest_memory_release(RecompGuestMemoryLease *lease);
 bool recomp_guest_memory_read(GuestContext *ctx, uint64_t guest_addr,
                               void *destination, size_t size);
 bool recomp_guest_memory_write(GuestContext *ctx, uint64_t guest_addr,
                                const void *source, size_t size);
+bool recomp_guest_gpu_memory_read(GuestContext *ctx, uint64_t guest_addr,
+                                  void *destination, size_t size);
+bool recomp_guest_gpu_memory_write(GuestContext *ctx, uint64_t guest_addr,
+                                   const void *source, size_t size);
 bool recomp_vm_query_extent(GuestContext *ctx, uint64_t addr,
                             GuestVMExtent *snapshot);
 bool recomp_vm_set_protection(GuestContext *ctx, uint64_t addr, size_t size,

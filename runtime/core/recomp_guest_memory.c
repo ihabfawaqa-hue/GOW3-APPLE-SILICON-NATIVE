@@ -16,7 +16,8 @@ static GuestContext *process_context(GuestContext *ctx) {
 }
 
 static bool range_is_accessible_locked(GuestContext *proc, uint64_t start,
-                                       uint64_t end, int access) {
+                                       uint64_t end, int access,
+                                       bool require_guest_access) {
   uint64_t cursor = start;
 
   while (cursor < end) {
@@ -26,7 +27,7 @@ static bool range_is_accessible_locked(GuestContext *proc, uint64_t start,
       extent = extent->next;
     if (!extent || extent->is_free || extent->size == 0)
       return false;
-    if ((extent->prot & access) != access)
+    if (require_guest_access && (extent->prot & access) != access)
       return false;
     if (extent->size > UINT64_MAX - extent->addr)
       return false;
@@ -67,9 +68,10 @@ bool recomp_vm_split_extent_at(GuestContext *proc, uint64_t at) {
   return true;
 }
 
-bool recomp_guest_memory_acquire(GuestContext *ctx, uint64_t guest_addr,
-                                 size_t size, int access,
-                                 RecompGuestMemoryLease *lease) {
+static bool acquire_guest_memory(GuestContext *ctx, uint64_t guest_addr,
+                                size_t size, int access,
+                                bool require_guest_access,
+                                RecompGuestMemoryLease *lease) {
   if (!lease)
     return false;
   memset(lease, 0, sizeof(*lease));
@@ -92,7 +94,8 @@ bool recomp_guest_memory_acquire(GuestContext *ctx, uint64_t guest_addr,
   // the extent and prevents remapping of a physical alias until release.
   ps4_direct_mem_guest_access_lock();
   pthread_mutex_lock(&proc->vm_mutex);
-  if (!range_is_accessible_locked(proc, guest_addr, end, access)) {
+  if (!range_is_accessible_locked(proc, guest_addr, end, access,
+                                  require_guest_access)) {
     pthread_mutex_unlock(&proc->vm_mutex);
     ps4_direct_mem_guest_access_unlock();
     return false;
@@ -104,6 +107,21 @@ bool recomp_guest_memory_acquire(GuestContext *ctx, uint64_t guest_addr,
   lease->size = size;
   lease->held = true;
   return true;
+}
+
+bool recomp_guest_memory_acquire(GuestContext *ctx, uint64_t guest_addr,
+                                 size_t size, int access,
+                                 RecompGuestMemoryLease *lease) {
+  return acquire_guest_memory(ctx, guest_addr, size, access, true, lease);
+}
+
+// The GPU shares committed guest allocations even when the guest CPU has
+// changed its logical page permissions. Keep allocation and range validation,
+// but do not apply guest CPU read/write/execute rights to GPU accesses.
+bool recomp_guest_gpu_memory_acquire(GuestContext *ctx, uint64_t guest_addr,
+                                     size_t size, int access,
+                                     RecompGuestMemoryLease *lease) {
+  return acquire_guest_memory(ctx, guest_addr, size, access, false, lease);
 }
 
 void recomp_guest_memory_release(RecompGuestMemoryLease *lease) {
@@ -142,6 +160,34 @@ bool recomp_guest_memory_write(GuestContext *ctx, uint64_t guest_addr,
   recomp_guest_memory_release(&lease);
   if (ps4_gnm_notify_cpu_write)
     ps4_gnm_notify_cpu_write(guest_addr, size);
+  return true;
+}
+
+bool recomp_guest_gpu_memory_read(GuestContext *ctx, uint64_t guest_addr,
+                                  void *destination, size_t size) {
+  if (!destination)
+    return false;
+  RecompGuestMemoryLease lease;
+  if (!recomp_guest_gpu_memory_acquire(ctx, guest_addr, size, PROT_READ,
+                                       &lease))
+    return false;
+  memcpy(destination, lease.host_pointer, size);
+  recomp_guest_memory_release(&lease);
+  return true;
+}
+
+bool recomp_guest_gpu_memory_write(GuestContext *ctx, uint64_t guest_addr,
+                                   const void *source, size_t size) {
+  if (!source)
+    return false;
+  RecompGuestMemoryLease lease;
+  if (!recomp_guest_gpu_memory_acquire(ctx, guest_addr, size, PROT_WRITE,
+                                       &lease))
+    return false;
+  memcpy(lease.host_pointer, source, size);
+  recomp_guest_memory_release(&lease);
+  // GPU writes have separate cache visibility and completion rules. Do not
+  // misreport them as CPU writes through ps4_gnm_notify_cpu_write().
   return true;
 }
 

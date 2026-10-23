@@ -39,4 +39,4 @@ KosmicKrisp remains NOT TESTED. The official SDK installer crashed before compon
 
 ## Integration boundary still open
 
-The production app remains on custom Metal. Safe integration still needs the primary-runtime implementation and installation of the v1 guest-memory callbacks, a `GuestContext`-to-PS4_SYSV import adapter, the 9 remaining host callbacks, page-fault handling, GPU write invalidation, EOP/equeue synchronization, and ordered init/shutdown. Do not link test stubs or promote the diagnostic Vulkan device as a renderer.
+The production app remains on custom Metal. The primary runtime now exposes GPU-specific checked memory access and a tested first-priority SIGSEGV/SIGBUS dispatch slot, but no imported handler or v1 guest-memory callbacks are installed. Safe integration still needs a host page-protection overlay (the Mac uses 16 KiB host pages while the candidate tracks 4 KiB pages), a `GuestContext`-to-PS4_SYSV import adapter, the 9 remaining host callbacks, GPU write invalidation, EOP/equeue synchronization, and ordered init/shutdown. Do not link test stubs or promote the diagnostic Vulkan device as a renderer.

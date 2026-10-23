@@ -31,6 +31,8 @@ void recomp_set_current_ctx(GuestContext *ctx) {
 }
 
 static void crash_handler(int sig, siginfo_t *si, void *ucontext) {
+  if (recomp_dispatch_gpu_fault(sig, ucontext, si ? si->si_addr : NULL))
+    return;
   ps4_log_drain_sync(1.0); // pending output first, so the FATAL report below is not lost
   if (g_current_ctx) {
     fprintf(stderr,

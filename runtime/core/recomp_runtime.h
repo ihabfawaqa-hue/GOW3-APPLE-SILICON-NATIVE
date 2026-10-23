@@ -57,6 +57,14 @@ typedef struct RecompGuestMemoryLease {
   bool held;
 } RecompGuestMemoryLease;
 
+// Optional GPU page-fault handler. Install after the GPU library is loaded and
+// before its page tracking can protect guest pages. The signal dispatcher
+// invokes it before the runtime's fatal SIGSEGV/SIGBUS diagnostics.
+typedef int (*RecompGpuFaultHandler)(void *ucontext, void *fault_address);
+void recomp_set_gpu_fault_handler(RecompGpuFaultHandler handler);
+int recomp_dispatch_gpu_fault(int signal_number, void *ucontext,
+                              void *fault_address);
+
 bool recomp_guest_memory_acquire(GuestContext *ctx, uint64_t guest_addr,
                                  size_t size, int access,
                                  RecompGuestMemoryLease *lease);

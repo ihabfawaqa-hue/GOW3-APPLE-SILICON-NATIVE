@@ -49,7 +49,18 @@ def test_classifier():
 
     flat_white = [0x00FFFFFF] * 10000
     result = classify_pixels(flat_white, 100, 100)
-    assert result["frame_assessment"] == "FLAT_CLEAR_OR_FALLBACK"
+    assert result["frame_assessment"] == "LOW_VARIANCE_FRAME_UNVERIFIED"
+    assert result["visual_authenticity"] == "UNVERIFIED"
+
+    # A mostly-black, few-color title card or studio logo has low variance but
+    # is not evidence of a clear operation or fallback shader.
+    title_card = [0x00000000] * 10000
+    for y in range(45, 55):
+        for x in range(35, 65):
+            index = y * 100 + x
+            title_card[index] = 0x00FFFFFF if (x + y) % 2 else 0x00CC3344
+    result = classify_pixels(title_card, 100, 100)
+    assert result["frame_assessment"] == "LOW_VARIANCE_FRAME_UNVERIFIED"
     assert result["visual_authenticity"] == "UNVERIFIED"
 
     # Approximate the real capture's few green/purple bins and black left half.
@@ -81,4 +92,4 @@ def test_classifier():
 
 if __name__ == "__main__":
     test_classifier()
-    print("PASS: black, flat, polygon-candidate, and high-variation frames remain UNVERIFIED")
+    print("PASS: black, low-variance/title-card, polygon-candidate, and high-variation frames remain UNVERIFIED")

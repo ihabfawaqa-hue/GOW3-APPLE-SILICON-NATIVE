@@ -58,6 +58,7 @@ SOURCE_FILES = [
     "tests/test_captured_draw_replay_png.py",
     "tests/test_texture_descriptor_decoding.py",
     "tests/test_authenticity_classifier.py",
+    "tests/test_runtime_log_artifact.py",
     "tests/test_shader_telemetry_truth.py",
 ]
 PRESENT_RE = re.compile(
@@ -77,6 +78,14 @@ def sha256(path: Path) -> str:
 
 def write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def write_combined_runtime_log(path: Path, stdout: str, stderr: str) -> None:
+    """Copy both bounded streams into one convenient, clearly separated log."""
+    path.write_text(
+        "=== stdout.log ===\n" + stdout + "\n=== stderr.log ===\n" + stderr,
+        encoding="utf-8",
+    )
 
 
 def git_revision() -> str | None:
@@ -252,8 +261,11 @@ def assess_frame(
         and abs(left_black_ratio - right_black_ratio) >= 0.25
     ):
         return "MALFORMED_POLYGON_CANDIDATE"
+    # Low color diversity also describes legitimate title cards and studio
+    # logos. This label reports the measured property; it does not imply that
+    # the pixels came from a clear operation or fallback shader.
     if unique_bins < 32 or dominant_ratio > 0.65 or luminance_stddev < 15.0:
-        return "FLAT_CLEAR_OR_FALLBACK"
+        return "LOW_VARIANCE_FRAME_UNVERIFIED"
     return "NONTRIVIAL_RENDER_UNVERIFIED"
 
 
@@ -750,6 +762,7 @@ def main() -> int:
 
     stdout = (run_dir / "stdout.log").read_text(errors="replace")
     stderr = (run_dir / "stderr.log").read_text(errors="replace")
+    write_combined_runtime_log(run_dir / "runtime.log", stdout, stderr)
     full_text = stdout + "\n" + stderr
     gpu = parse_log_metrics(stdout, stderr)
     milestones = milestone_summary(stdout, stderr, gpu)
@@ -901,6 +914,7 @@ def main() -> int:
             if comparison.get("mean_absolute_rgb_difference_64x36") is not None else ""
         ),
         f"- GPU state capture: **{capture_manifest['status']}** ({len(capture_files)} files); diagnostic replay: NOT_RUN_BY_SMOKE",
+        "- Combined runtime log: `runtime.log` (source streams preserved as `stdout.log` and `stderr.log`)",
         f"- First blocker: {blocker}",
         f"- Artifacts: `{run_dir}`", "",
         "Counters and color statistics describe observed activity only. They do not establish correct rendering.",

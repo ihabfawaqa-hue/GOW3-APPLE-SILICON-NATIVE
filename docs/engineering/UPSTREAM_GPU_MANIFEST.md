@@ -1,42 +1,60 @@
-# Upstream GPU manifest
+# Upstream GPU import manifest
 
-Updated: 2026-10-23. Full source and platform work are isolated at `/Users/ihabfawaqa/Downloads/gow3-arm64-gpu-import`, branch `luna/gow3gpu-integration`. This primary repository does not link that library into `ps4_app`.
+Updated: 2026-10-23. The current isolated import is `/Users/ihabfawaqa/Downloads/gow3-arm64-runtime-int`, branch `luna/gow3-runtime-integration`, commit `a0a7a9d`. The production `ps4_app` still does not load or link this candidate GPU; it continues to use the custom Metal path.
 
-## Provenance and required fixes
+## Source and provenance
 
 | Item | Value |
 |---|---|
-| Candidate | `https://github.com/Sohebdsa/gow3_pc`, branch `gow3`, repository commit `b907d8a9f2324ba5f514fbfe7de803e027c6ca26` |
-| shadPS4 base | `b4e7ae776071ceb1dd35004577a8719481e1d258` from candidate `gpu/VENDOR.txt` |
-| License | GPL-2.0-or-later GPU source; per-file notices and third-party licenses retained |
-| Target tested | macOS 27.0, Apple M2, native arm64 |
+| Upstream repository | `https://github.com/Sohebdsa/gow3_pc` |
+| Inspected branch / revision | `gow3` / `b907d8a9f2324ba5f514fbfe7de803e027c6ca26` |
+| Imported source | Candidate `gpu/`, `src/`, tests, licenses, and exact Git submodules under `third_party/gow3gpu/` |
+| Vendored shadPS4 base | `b4e7ae776071ceb1dd35004577a8719481e1d258`, per upstream `gpu/VENDOR.txt` |
+| License | GPL-2.0-or-later GPU source; per-file SPDX notices and bundled dependency licenses are retained |
+| Upstream build | CMake, C++23 shared library; dependencies and revisions are recorded in `third_party/gow3gpu/IMPORT_MANIFEST.md` |
+| Tested target | macOS 27.0, Apple M2, native arm64 |
 
-The candidate includes all three requested GoW3 fixes and their regression tests; all tests pass on native arm64:
+`gpu/VENDOR.txt` records shader-recompiler backports `233562929`, `d96278e1e`, `e518a6515`, `282e5c792`, `fb6367d29`, `94e217781`, `d1cb90dbb`, `dd43d1cac`, and `ef08b1e1f`. The manifest preserves the upstream abbreviated identifiers; it does not claim to have expanded or independently verified each commit hash. Do not substitute arbitrary current shadPS4 files.
 
-| Commit | Behavior | Test |
+## GoW3-specific corrections
+
+All three requested commits are present in the selected source revision. Their CPU-side regression programs were rebuilt and passed as native arm64 executables:
+
+| Commit | Correction | Regression |
 |---|---|---|
-| `036d5d7d78f5fef7b88ffa69b4f07bee108f697f` | Image alias synchronization | `test_aliasing.cpp`: PASS |
-| `4676e1c47171f1b1f255d70de3a5f8f07479770f` | Effective depth/stencil state | `test_depth_stencil_state.cpp`: PASS |
-| `9c88add1e69657c87f215628573633a0529fa9a9` | Scaled MIN/MAX blend rewrite | `test_blend_rewrite.cpp`: PASS |
+| `036d5d7d78f5fef7b88ffa69b4f07bee108f697f` | Synchronize compatible image views backed by aliased guest memory | `test_aliasing.cpp`: PASS |
+| `4676e1c47171f1b1f255d70de3a5f8f07479770f` | Use effective depth/stencil attachment state, including fullscreen/post-processing draws | `test_depth_stencil_state.cpp`: PASS |
+| `9c88add1e69657c87f215628573633a0529fa9a9` | Preserve scaled MIN/MAX blending behavior, including the GoW3 supplemental draw | `test_blend_rewrite.cpp`: PASS |
 
-## Current isolated build/import record
+These CPU-side tests do not validate actual Vulkan image memory, guest command processing, or game output.
 
-The isolated candidate target compiles and links as `/tmp/gow3_gpu_import_cmake/libgow3gpu.dylib` (Mach-O arm64). The source import is `d003e97`; the native port, feature probes, local platform/ARM64 adaptations, and exact submodule gitlinks are committed on isolated branch `luna/gow3gpu-integration` at `342f841`. Candidate commit `2ea5d5c` adds the versioned guest-memory API, checked guest-address reads/write-backs and PM4 atomic access, plus its synthetic arm64 test. The VMA license/hash, Homebrew build dependencies, and full patch record are listed in the import worktree's `third_party/gow3gpu/IMPORT_MANIFEST.md`.
+## Local Apple Silicon port and build evidence
 
-The local changes add native timing/thread helpers, ARM-safe CPU relax, Mach-O embedded-font symbols, PM4 address conversion, macOS build rules, and Vulkan portability-enumeration/device-subset setup. They do not remove the renderer's required device features or alter Liverpool/shader/cache/render algorithms. The C ABI registration smoke resolves a known kernel NID using test-only runtime callback stubs; it is not a guest-memory or GPU-initialization test.
+The local platform changes are committed in the isolated branch and itemized in `third_party/gow3gpu/IMPORT_MANIFEST.md`. They cover macOS CMake/windowing and Vulkan portability setup, ARM64 timing/thread helpers, Mach-O symbols, page tracking at the M2's 16 KiB granularity, versioned guest-memory and host-runtime callbacks, and PM4 buffer lifetime through Liverpool `work_retired`. The source ownership, patches, dependencies, licenses, and test commands are recorded there.
 
-The dylib now has 9 unresolved non-memory `runtime_*` callbacks/globals not implemented/exported by the primary runtime: disabled-optimization state, errno, fault recovery, file translation, timing, restart, host-thread attachment, and TSC frequency. Its versioned memory API has passed an isolated contract test, and the audited texture, buffer, rasterizer, shader, sampler and Liverpool guest-address paths now use numeric guest VAs through that service instead of direct host-pointer casts. The primary runtime has not installed the callbacks or connected its page-fault and GPU-write invalidation ownership, so this is not a live integration.
+| Check | Result |
+|---|---|
+| Full candidate GPU CMake target | PASS: `libgow3gpu.dylib` builds as Mach-O arm64 at `/tmp/gow3gpu-runtime-int-build/libgow3gpu.dylib` |
+| Guest-memory contract and host-service callbacks | PASS, synthetic: versioned callbacks and host runtime tests pass; `nm -u` shows no unresolved project `runtime_*` callback imports |
+| GNM `GuestContext` submit adapter | PASS, synthetic: validates guest argument arrays, copies bounded DCB/CCB bytes, retains them through submit-done and full retirement, rejects an unmapped array |
+| Candidate renderer and queue smoke | PASS, limited: KosmicKrisp initializes the candidate; a synthetic `GuestContext` PM4 NOP reaches the real candidate HLE and Liverpool queue, which reports `work_retired` before buffer release |
+| Candidate GPU teardown | NOT TESTED: the candidate C ABI still lacks coordinated renderer, kernel-service, SDL/window, and main-queue timer shutdown |
+| Production integration | NOT TESTED: no real game GNM import, guest submission, game memory, EOP/equeue event, or integrated VideoOut reaches this library |
 
-The import ABI also differs. The primary app resolves guest imports to generated `shim_*(GuestContext*)` wrappers; `sceGnmSubmitCommandBuffers` is decoded there and currently calls the Metal processor. The imported `gow3gpu_resolve(const char *scoped_nid)` returns PS4_SYSV function addresses, and the primary runtime has no call site or adapter for that resolver. These pointers must not be cast to `GuestContext*` shims. The candidate init path constructs a Vulkan presenter, the ABI has no shutdown function, and window closure calls `_Exit(0)`. Therefore this compiled standalone library is not integrated into production.
+The candidate-specific NOP smoke first failed because submit-done returned before draw-pipe/deferred-signal retirement. The isolated fix makes `gow3gpu_wait_idle` wait for `work_retired`, and the bounded rerun passes. This diagnostic wait is not a substitute for the guest's EOP/equeue completion contract.
 
-## Vulkan evidence
+## Vulkan evidence on Apple M2
 
-MoltenVK 1.4.2 on Apple M2 (Vulkan API 1.3.357, driver version 0.2.2210) advertises the source's required extensions. Core `robustBufferAccess=true`, but the source-required `robustBufferAccess2=false` and `nullDescriptor=false`, while `robustImageAccess2` and divisor support are available. The candidate explicitly asserts and enables all three robustness2 features and creates null resource descriptors in rasterizer paths. Strict device creation returns `VK_ERROR_FEATURE_NOT_PRESENT`; core robustness is not treated as an equivalent feature substitute. The [Khronos Vulkan specification](https://registry.khronos.org/vulkan/specs/latest-extensions/man/html/VkPhysicalDeviceRobustness2FeaturesEXT.html) defines `nullDescriptor` separately as null resources acting as unbound descriptors.
+KosmicKrisp, built from Mesa revision `09a9fae26d5df276a23b3f66050cd0d1d227800a`, passes the tested source-derived feature/device creation gate, swapchain presentation, storage-image compute/readback, offscreen barriers/readback, image-allocation aliasing, and view reinterpretation. The standalone presenter also initializes. The report and build logs are under `/Users/ihabfawaqa/Library/Application Support/GOW3Lab/runs/vulkan_20261023_kosmickrisp_m2/`.
 
-A separate diagnostic device filtered to supported bits passes the measured swapchain present, push-descriptor compute/storage-image readback, offscreen readback, shared-image-allocation alias, and UNORM/sRGB view tests. D16S8 and D24S8 are unsupported; D32S8 is supported. The pinned `GetSupportedFormat` path can fall back from D16S8 to D32S8, but guest depth upload/sampling/stencil/readback semantics have not been validated. The aggregate renderer verdict is PARTIAL, not PASS. The unpatched source instance path separately fails with `VK_ERROR_INCOMPATIBLE_DRIVER`; the local Apple portability patch allows M2 enumeration but does not fix required feature support.
+D16S8 and D24S8 are unsupported by the probed device; D32S8 is supported. Guest depth conversion, sampling, stencil behavior, and readback through that fallback are not tested. This is a bounded host capability pass, not a GoW3 rendering pass.
 
-KosmicKrisp remains NOT TESTED. The official SDK installer crashed before component selection; its licensing flow was not bypassed. The probe sources and exact interpretation are under the isolated `scripts/lab/probes/vulkan/` directory.
+MoltenVK 1.4.2 passes diagnostic presentation and readback cases but fails strict pinned renderer device creation because `robustBufferAccess2` and `nullDescriptor` are missing. No feature-bit bypass is accepted. Its report is `/Users/ihabfawaqa/Library/Application Support/GOW3Lab/runs/vulkan_20261023_moltenvk_m2/vulkan_moltenvk.json`.
 
-## Integration boundary still open
+## Production boundary and latest game evidence
 
-The production app remains on custom Metal. The primary runtime now exposes GPU-specific checked memory access and a tested first-priority SIGSEGV/SIGBUS dispatch slot, but no imported handler or v1 guest-memory callbacks are installed. Safe integration still needs a host page-protection overlay (the Mac uses 16 KiB host pages while the candidate tracks 4 KiB pages), a `GuestContext`-to-PS4_SYSV import adapter, the 9 remaining host callbacks, GPU write invalidation, EOP/equeue synchronization, and ordered init/shutdown. Do not link test stubs or promote the diagnostic Vulkan device as a renderer.
+The primary call graph still routes `shim_sceGnmSubmitCommandBuffers(GuestContext*)` to `ps4_gnm_metal_process_command_buffers`; `ps4_gnm_metal_present` owns presentation. The placeholder `gpu/gow3gpu_bridge.cpp` forwards back to Metal and is not the imported backend. The candidate `gow3gpu_resolve(const char *scoped_nid)` returns PS4_SYSV HLE function addresses, so it cannot be cast to the primary runtime's `GuestContext*` shim. The submit-specific adapter has been exercised synthetically, but no application call site invokes it.
+
+The latest bounded production run is `run_20261023_202535_550108`; it reports `native-metal`. The Sony and Santa Monica cards are correct in captured samples, followed by a blank sample, a severely stretched Kratos face texture, and persistent white/black/white bands. Screenshots, copied logs, and draw traces are under `/Users/ihabfawaqa/Downloads/GOW3-run-20261023-202535/`. The frame trace does not contain the matching per-draw texture/resource snapshots needed to attribute the corruption.
+
+Do not promote the candidate until the runtime installs its memory and host-service contracts, routes typed GNM imports, establishes one GPU completion/event owner and one VideoOut presenter, and passes a real bounded guest workload with safe teardown.

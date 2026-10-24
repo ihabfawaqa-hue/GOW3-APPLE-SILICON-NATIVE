@@ -252,7 +252,12 @@ def assess_frame(
     luminance_stddev: float, left_black_ratio: float, right_black_ratio: float,
 ) -> str:
     """Describe coarse output without treating color statistics as authenticity."""
-    if sampled_pixels == 0 or black_ratio > 0.98:
+    # A black title-card background can dominate the sample while a valid logo
+    # still occupies a small fraction of the image. Treat only a near-black,
+    # single-color sample as an empty/black frame.
+    if sampled_pixels == 0 or (
+        black_ratio > 0.98 and unique_bins <= 1 and dominant_ratio > 0.98
+    ):
         return "NO_FRAME_OR_BLACK"
 
     # A few flat colors plus a strong left/right black boundary is a useful

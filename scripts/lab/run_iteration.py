@@ -568,6 +568,21 @@ def parse_log_metrics(stdout: str, stderr: str) -> dict[str, object]:
     else:
         snapshot = None
     active = "native-metal" if backend_match else ("vulkan" if vulkan_match else "not-confirmed")
+    eop_completions = re.findall(
+        r"\[gpu-sync\] EVENT_WRITE_EOP completed: .*?total=(\d+)", text
+    )
+    eop_rejections = re.findall(r"\[gpu-sync\] EOP rejected:", text)
+    eop_withheld = re.findall(r"\[gpu-sync\] EOP withheld:", text)
+    if eop_completions:
+        sync_state = (
+            "EOP_COMPLETION_SAMPLED_WITH_FAILURES"
+            if eop_rejections or eop_withheld
+            else "EOP_COMPLETION_SAMPLED_NO_REJECTIONS"
+        )
+    elif eop_rejections or eop_withheld:
+        sync_state = "EOP_FAILURES_OBSERVED_NO_COMPLETION_SAMPLE"
+    else:
+        sync_state = "NOT_INSTRUMENTED"
     return {
         "configured_backend_from_source": "native-metal",
         "active_backend": active,
@@ -581,7 +596,11 @@ def parse_log_metrics(stdout: str, stderr: str) -> dict[str, object]:
         "gcn_fallback_log_records": gcn_fallback_logs,
         "shader_pipeline_errors": shader_errors[:20],
         "first_unsupported_operation": unsupported.strip() if unsupported else None,
-        "gpu_synchronization_state": "NOT_INSTRUMENTED",
+        "gpu_synchronization_state": sync_state,
+        "gpu_eop_completion_log_records": len(eop_completions),
+        "gpu_eop_last_reported_completion_total": max(map(int, eop_completions), default=None),
+        "gpu_eop_rejection_log_records": len(eop_rejections),
+        "gpu_eop_withheld_log_records": len(eop_withheld),
     }
 
 
@@ -868,6 +887,13 @@ def main() -> int:
     baseline["startup_milestones"] = milestones
     baseline["captured_frame_count"] = len(frames)
     baseline["gpu_draw_capture"] = capture_manifest
+    baseline["gpu_synchronization"] = {
+        "state": gpu["gpu_synchronization_state"],
+        "completion_log_records": gpu["gpu_eop_completion_log_records"],
+        "last_reported_completion_total": gpu["gpu_eop_last_reported_completion_total"],
+        "rejection_log_records": gpu["gpu_eop_rejection_log_records"],
+        "withheld_log_records": gpu["gpu_eop_withheld_log_records"],
+    }
     baseline["frame_analysis"] = {
         "classification_counts": dict(frame_classifications),
         "latest_frame": latest_frame,
@@ -920,6 +946,7 @@ def main() -> int:
         "runtime_termination_reason": runtime_result["termination_reason"],
         "active_graphics_backend": gpu["active_backend"],
         "gpu_draw_capture": capture_manifest,
+        "gpu_synchronization": baseline["gpu_synchronization"],
         "startup_milestones": milestones,
         "captured_frames": len(frames),
         "frame_classification_counts": dict(frame_classifications),
@@ -932,6 +959,7 @@ def main() -> int:
         f"# GOW3 run {run_id}", "", f"- Session verdict: **{verdict}**",
         f"- Build: **PASS** ({binary_arch})", f"- Runtime: **{runtime_result['status']}** ({runtime_result['termination_reason']})",
         f"- Active graphics backend: **{gpu['active_backend']}**",
+        f"- GPU completion: **{gpu['gpu_synchronization_state']}**; sampled {gpu['gpu_eop_completion_log_records']} completion records; last reported cumulative total {gpu['gpu_eop_last_reported_completion_total']}; rejected {gpu['gpu_eop_rejection_log_records']}, withheld {gpu['gpu_eop_withheld_log_records']}.",
         f"- Frames captured: **{len(frames)}**; authenticity: **UNVERIFIED**",
         f"- Frame classifications: `{json.dumps(dict(frame_classifications), sort_keys=True)}`",
         f"- Latest frame assessment: **{latest_frame['frame_assessment']}**" if latest_frame else "- Latest frame assessment: unavailable",

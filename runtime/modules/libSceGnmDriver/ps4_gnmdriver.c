@@ -6,6 +6,7 @@
  */
 
 #include "ps4_gnmdriver.h"
+#include "ps4_kernel_sys.h"
 #include "recomp_runtime.h"
 #include <unistd.h>
 #include <time.h>
@@ -197,7 +198,8 @@ int32_t sceGnmGetOffChipTessellationBufferSize(void) {
 }
 
 uint32_t sceGnmGetGpuCoreClockFrequency(void) {
-    return 800u; // Liverpool GPU base clock: 800 MHz
+    // PS4 SDK returns the frequency in Hz; shadPS4 models the same base clocks.
+    return sceKernelIsNeoMode() ? 911000000u : 800000000u;
 }
 
 int32_t sceGnmAreSubmitsAllowed(void) {

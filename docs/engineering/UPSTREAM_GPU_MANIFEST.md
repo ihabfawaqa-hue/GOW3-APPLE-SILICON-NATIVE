@@ -1,6 +1,6 @@
 # Upstream GPU import manifest
 
-Updated: 2026-10-23. The current isolated import is `/Users/ihabfawaqa/Downloads/gow3-arm64-runtime-int`, branch `luna/gow3-runtime-integration`, commit `a0a7a9d`. The production `ps4_app` still does not load or link this candidate GPU; it continues to use the custom Metal path.
+Updated: 2026-10-24. The current isolated import is `/Users/ihabfawaqa/Downloads/gow3-arm64-runtime-int`, branch `luna/gow3-runtime-integration`, commit `fe69130` (synthetic submit/queue-retirement fix `a0a7a9d`). The production `ps4_app` still does not load or link this candidate GPU; it continues to use the custom Metal path.
 
 ## Source and provenance
 
@@ -41,7 +41,7 @@ The local platform changes are committed in the isolated branch and itemized in 
 | Candidate GPU teardown | NOT TESTED: the candidate C ABI still lacks coordinated renderer, kernel-service, SDL/window, and main-queue timer shutdown |
 | Production integration | NOT TESTED: no real game GNM import, guest submission, game memory, EOP/equeue event, or integrated VideoOut reaches this library |
 
-The candidate-specific NOP smoke first failed because submit-done returned before draw-pipe/deferred-signal retirement. The isolated fix makes `gow3gpu_wait_idle` wait for `work_retired`, and the bounded rerun passes. This diagnostic wait is not a substitute for the guest's EOP/equeue completion contract.
+The candidate-specific NOP smoke first failed because submit-done returned before draw-pipe/deferred-signal retirement. The isolated fix makes `gow3gpu_wait_idle` wait for `work_retired`, and the bounded rerun passes. This diagnostic wait is not a substitute for the guest's EOP/equeue completion contract. The separate active Metal path was subsequently fixed to wait for its submitted Metal command buffer before publishing labels and events. A 25-second PS4 Pro game smoke sampled completion through total 6,240 with no rejection logs. That result validates only the legacy comparison path and does not satisfy the candidate's completion contract.
 
 ## Vulkan evidence on Apple M2
 

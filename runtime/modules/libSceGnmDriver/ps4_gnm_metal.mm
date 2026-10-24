@@ -10,6 +10,7 @@
 
 #include "ps4_gnm_metal.h"
 #include "ps4_gnmdriver.h"
+#include "ps4_kernel_sys.h"
 #include "ps4_metal_screen.h"
 #include "spirv_msl.hpp"
 #include "ps4_gcn_recompiler.h"
@@ -30,6 +31,7 @@
 #include <vector>
 #include <string>
 #include <fstream>
+#include <sys/mman.h>
 
 // PM4 Liverpool Opcode constants
 #define PM4_OP_NOP                         0x10
@@ -351,6 +353,7 @@ static uint64_t g_vertex_buffers_bound_count = 0;
 static uint64_t g_index_buffers_bound_count = 0;
 static uint64_t g_textures_resolved_count = 0;
 static uint64_t g_command_buffers_processed_count = 0;
+static uint64_t g_eop_completion_count = 0;
 static uint64_t g_resolved_vb_gpu_addr = 0;
 static size_t g_resolved_vb_bytes = 0;
 static uint32_t g_resolved_vb_stride = 0;
@@ -1074,9 +1077,11 @@ static size_t CaptureGuestRange(GuestContext *ctx, const char *directory, const 
     char path[2048];
     int path_len = snprintf(path, sizeof(path), "%s/%s", directory, name);
     if (path_len <= 0 || (size_t)path_len >= sizeof(path)) return 0;
+    std::vector<uint8_t> snapshot(bytes);
+    if (!recomp_guest_gpu_memory_read(ctx, guest_addr, snapshot.data(), bytes)) return 0;
     FILE *file = fopen(path, "wb");
     if (!file) return 0;
-    size_t written = fwrite(ctx->mem_base + guest_addr, 1, bytes, file);
+    size_t written = fwrite(snapshot.data(), 1, bytes, file);
     fclose(file);
     return written;
 }
@@ -1104,6 +1109,11 @@ static bool CaptureShaderAddressFilterMatches(void) {
     return (!has_vs_filter || wanted_vs == g_state.vsGpuAddr) &&
            (!has_ps_filter || wanted_ps == g_state.psGpuAddr);
 }
+
+static void CaptureFragmentResourceSnapshot(GuestContext *ctx, const char *directory,
+                                            uint32_t update,
+                                            GcnTranslate::Program *vertex_program,
+                                            const uint32_t *pixel_user_data);
 
 static void CaptureLargestDrawState(GuestContext *ctx, uint64_t dcb_addr, size_t dcb_size,
                                     uint32_t packet_offset_dw, uint32_t opcode,
@@ -1236,6 +1246,11 @@ static void CaptureLargestDrawState(GuestContext *ctx, uint64_t dcb_addr, size_t
         resolved_vs_buffers = GcnTranslate::ResolveBuffers(*diagnostic_vs, g_state.vsUserData);
         resolved_vertex_inputs = GcnTranslate::ResolveVertexInputs(*diagnostic_vs, g_state.vsUserData);
         flat_user_data_captured = !flat_user_data.words.empty();
+        const char *capture_fragment = getenv("GOW3_CAPTURE_FRAGMENT_IMAGES");
+        if (capture_fragment && strcmp(capture_fragment, "1") == 0) {
+            CaptureFragmentResourceSnapshot(ctx, directory, g_draw_capture_updates,
+                                            diagnostic_vs.get(), g_state.psUserData);
+        }
     }
 
     char flat_userdata_filename[96] = {};
@@ -1637,6 +1652,134 @@ static DecodedTextureInfo DecodeTextureDescriptorWords(const uint32_t *dw, size_
     info.blockCompressed = bytesPerBlock != 0;
     info.valid = true;
     return info;
+}
+
+static void CaptureFragmentResourceSnapshot(GuestContext *ctx, const char *directory,
+                                            uint32_t update,
+                                            GcnTranslate::Program *vertex_program,
+                                            const uint32_t *pixel_user_data) {
+    if (!ctx || !ctx->mem_base || !directory || !vertex_program || !pixel_user_data) return;
+
+    char manifest_path[2048];
+    const int path_len = snprintf(manifest_path, sizeof(manifest_path),
+                                  "%s/draw_largest_ps_images_update%u.json",
+                                  directory, update);
+    if (path_len <= 0 || (size_t)path_len >= sizeof(manifest_path)) return;
+    FILE *manifest = fopen(manifest_path, "wb");
+    if (!manifest) return;
+
+    std::string failure_reason;
+    auto pixel_program = GcnTranslate::Translate(
+        GcnTranslate::Stage::Fragment, g_state.psGpuAddr, pixel_user_data,
+        GcnTranslate::ParamCount(*vertex_program), g_state.fragmentState,
+        &failure_reason);
+    if (!pixel_program) {
+        fprintf(manifest,
+                "{\"schema_version\":1,\"capture_status\":\"FRAGMENT_TRANSLATION_FAILED\","
+                "\"pixel_shader_address\":\"0x%llx\",\"image_count\":0}\n",
+                (unsigned long long)g_state.psGpuAddr);
+        fclose(manifest);
+        return;
+    }
+
+    const auto images = GcnTranslate::ResolveImages(*pixel_program, pixel_user_data);
+    const size_t count = std::min<size_t>(images.size(), 16);
+    size_t remaining_bytes = 8u * 1024u * 1024u;
+    fprintf(manifest,
+            "{\"schema_version\":1,\"capture_status\":\"SHADER_RESOLVED\","
+            "\"pixel_shader_address\":\"0x%llx\",\"image_count\":%zu,"
+            "\"images_truncated\":%s,\"images\":[",
+            (unsigned long long)g_state.psGpuAddr, count,
+            images.size() > count ? "true" : "false");
+
+    for (size_t i = 0; i < count; ++i) {
+        const auto &image = images[i];
+        const auto &dw = image.words;
+        const DecodedTextureInfo decoded =
+            DecodeTextureDescriptorWords(dw.data(), dw.size(), ctx->mem_size);
+        const uint32_t raw_width = (dw[2] & 0x3FFFu) + 1u;
+        const uint32_t raw_height = ((dw[2] >> 14) & 0x3FFFu) + 1u;
+
+        char descriptor_name[112];
+        snprintf(descriptor_name, sizeof(descriptor_name),
+                 "draw_largest_ps_image_update%u_slot%u_descriptor.bin",
+                 update, image.msl_index);
+        char descriptor_path[2048];
+        const int descriptor_path_len = snprintf(descriptor_path, sizeof(descriptor_path),
+                                                 "%s/%s", directory, descriptor_name);
+        size_t descriptor_bytes = 0;
+        if (descriptor_path_len > 0 &&
+            (size_t)descriptor_path_len < sizeof(descriptor_path)) {
+            FILE *descriptor_file = fopen(descriptor_path, "wb");
+            if (descriptor_file) {
+                descriptor_bytes = fwrite(dw.data(), sizeof(uint32_t), dw.size(),
+                                          descriptor_file) * sizeof(uint32_t);
+                fclose(descriptor_file);
+            }
+        }
+
+        char resource_name[112] = {};
+        size_t requested_bytes = decoded.valid ? decoded.totalBytes : 0;
+        size_t capture_limit = std::min<size_t>(requested_bytes, 2u * 1024u * 1024u);
+        capture_limit = std::min(capture_limit, remaining_bytes);
+        size_t resource_bytes = 0;
+        if (decoded.valid && decoded.addr < ctx->mem_size && capture_limit > 0) {
+            snprintf(resource_name, sizeof(resource_name),
+                     "draw_largest_ps_image_update%u_slot%u_guest.bin",
+                     update, image.msl_index);
+            resource_bytes = CaptureGuestRange(ctx, directory, resource_name,
+                                               decoded.addr, capture_limit);
+            remaining_bytes -= resource_bytes;
+        }
+
+        fprintf(manifest,
+                "%s{\"msl_slot\":%u,\"resource_info_index\":%u,"
+                "\"load_mask\":%u,\"descriptor_words\":[",
+                i ? "," : "", image.msl_index, image.info_index,
+                (unsigned)image.load_mask);
+        for (size_t dword = 0; dword < dw.size(); ++dword) {
+            fprintf(manifest, "%s\"0x%08x\"", dword ? "," : "", dw[dword]);
+        }
+        fprintf(manifest, "],\"fetch_offsets\":[");
+        for (size_t dword = 0; dword < image.fetch_offsets.size(); ++dword) {
+            fprintf(manifest, "%s%u", dword ? "," : "", image.fetch_offsets[dword]);
+        }
+        fprintf(manifest, "],\"fetch_values\":[");
+        for (size_t dword = 0; dword < image.fetch_values.size(); ++dword) {
+            fprintf(manifest, "%s\"0x%08x\"", dword ? "," : "",
+                    image.fetch_values[dword]);
+        }
+        fprintf(manifest,
+                "],\"immediate_values\":[");
+        for (size_t dword = 0; dword < image.fetch_immediates.size(); ++dword) {
+            fprintf(manifest, "%s\"0x%08x\"", dword ? "," : "",
+                    image.fetch_immediates[dword]);
+        }
+        fprintf(manifest,
+                "],\"raw_fields\":{\"width\":%u,\"height\":%u,"
+                "\"data_format\":%u,\"number_format\":%u,\"image_type\":%u,"
+                "\"pitch_pixels\":%u,\"tile_mode\":%u},"
+                "\"decoder\":{\"valid\":%s,\"guest_address\":\"0x%llx\","
+                "\"decoded_width\":%u,\"decoded_height\":%u,"
+                "\"decoded_pitch_pixels\":%u,\"decoded_tile_mode\":%u,"
+                "\"row_bytes\":%zu,\"declared_bytes\":%zu},"
+                "\"descriptor_file\":\"%s\",\"descriptor_saved_bytes\":%zu,"
+                "\"guest_data_file\":\"%s\",\"guest_data_requested_bytes\":%zu,"
+                "\"guest_data_saved_bytes\":%zu,\"guest_data_complete\":%s}",
+                raw_width, raw_height, (dw[1] >> 20) & 0x3Fu,
+                (dw[1] >> 26) & 0xFu, (dw[3] >> 28) & 0xFu,
+                ((dw[4] >> 13) & 0x3FFFu) + 1u, (dw[3] >> 20) & 0x1Fu,
+                decoded.valid ? "true" : "false",
+                (unsigned long long)decoded.addr, decoded.width, decoded.height,
+                decoded.pitchPixels, decoded.tileMode, decoded.bytesPerRow,
+                requested_bytes, descriptor_name, descriptor_bytes, resource_name,
+                requested_bytes, resource_bytes,
+                decoded.valid && requested_bytes == capture_limit &&
+                        resource_bytes == capture_limit
+                    ? "true" : "false");
+    }
+    fputs("]}\n", manifest);
+    fclose(manifest);
 }
 
 // Untiles the mip 0 of a tiled texture into linear rows. Returns false when the tile mode is not
@@ -2782,6 +2925,62 @@ static id<MTLRenderPipelineState> GetOrCreateRenderPipeline(GuestContext *ctx) {
     return g_state.defaultRenderPipeline;
 }
 
+static bool CompleteMetalWorkForEop(const char *source_tag) {
+    if (g_state.currentRenderEncoder) {
+        [g_state.currentRenderEncoder endEncoding];
+        g_state.currentRenderEncoder = nil;
+    }
+    if (g_state.currentComputeEncoder) {
+        [g_state.currentComputeEncoder endEncoding];
+        g_state.currentComputeEncoder = nil;
+    }
+    if (!g_state.currentCmdBuffer) return true;
+
+    id<MTLCommandBuffer> submitted = g_state.currentCmdBuffer;
+    g_state.currentCmdBuffer = nil;
+    [submitted commit];
+    [submitted waitUntilCompleted];
+    if (submitted.status == MTLCommandBufferStatusCompleted) return true;
+
+    NSError *error = submitted.error;
+    fprintf(stderr,
+            "[gpu-sync] EOP withheld: preceding Metal command buffer failed "
+            "(source=%s status=%lu error=%s)\n",
+            source_tag ? source_tag : "unknown", (unsigned long)submitted.status,
+            error.localizedDescription.UTF8String ? error.localizedDescription.UTF8String : "none");
+    return false;
+}
+
+static bool WriteEopGuestMemory(GuestContext *ctx, uint64_t guest_addr,
+                                uint64_t value, size_t size) {
+    RecompGuestMemoryLease lease;
+    if (!recomp_guest_gpu_memory_acquire(ctx, guest_addr, size, PROT_WRITE, &lease)) {
+        return false;
+    }
+    if (size == sizeof(uint32_t)) {
+        __atomic_store_n((uint32_t *)lease.host_pointer, (uint32_t)value, __ATOMIC_RELEASE);
+    } else {
+        __atomic_store_n((uint64_t *)lease.host_pointer, value, __ATOMIC_RELEASE);
+    }
+    recomp_guest_memory_release(&lease);
+    return true;
+}
+
+static void LogEopRejection(const char *reason, const char *source_tag,
+                            uint64_t guest_addr, uint32_t data_sel,
+                            uint32_t int_sel) {
+    static uint64_t rejected_count = 0;
+    const uint64_t count = ++rejected_count;
+    if (count <= 8 || (count % 120) == 0) {
+        fprintf(stderr,
+                "[gpu-sync] EOP rejected: reason=%s source=%s dst=0x%llx "
+                "data_sel=%u int_sel=%u total=%llu\n",
+                reason, source_tag ? source_tag : "unknown",
+                (unsigned long long)guest_addr, data_sel, int_sel,
+                (unsigned long long)count);
+    }
+}
+
 static void ProcessStatePacket(GuestContext *ctx, uint32_t opcode, const uint32_t *payload, uint32_t payload_dw, const char *source_tag) {
     if (!ctx) return;
 
@@ -2967,38 +3166,78 @@ static void ProcessStatePacket(GuestContext *ctx, uint32_t opcode, const uint32_
             uint64_t addr_hi = ((uint64_t)(payload[2] & 0xFFFFu)) << 32;
             uint64_t dst_addr = addr_hi | addr_lo;
             uint32_t data_sel = (payload[2] >> 29) & 0x7;
-            uint32_t int_sel  = (payload[2] >> 24) & 0x7;
+            uint32_t int_sel  = (payload[2] >> 24) & 0x3;
             uint64_t write_val = 0;
 
-            if (dst_addr != 0 && ctx->mem_base && dst_addr + 8 <= ctx->mem_size) {
-                if (data_sel == 1) {
-                    uint32_t val32 = payload[3];
-                    write_val = val32;
-                    __atomic_store_n((uint32_t *)(ctx->mem_base + dst_addr), val32, __ATOMIC_RELEASE);
-                    if ((dst_addr & 7) == 0 && payload_dw == 4) {
-                        __atomic_store_n((uint64_t *)(ctx->mem_base + dst_addr), (uint64_t)val32, __ATOMIC_RELEASE);
-                    }
-                } else if (data_sel == 2) {
-                    write_val = (uint64_t)payload[3] | ((payload_dw >= 5) ? ((uint64_t)payload[4] << 32) : 0ULL);
-                    __atomic_store_n((uint64_t *)(ctx->mem_base + dst_addr), write_val, __ATOMIC_RELEASE);
-                } else if (data_sel == 3) {
-                    static std::atomic<uint64_t> s_gpu_ts{1000};
-                    write_val = s_gpu_ts.fetch_add(100);
-                    __atomic_store_n((uint64_t *)(ctx->mem_base + dst_addr), write_val, __ATOMIC_RELEASE);
-                }
-                g_last_eop_dst.store(dst_addr);
-                g_last_eop_val.store(write_val);
-                std::atomic_thread_fence(std::memory_order_seq_cst);
-#if defined(__aarch64__)
-                asm volatile("dmb ish" ::: "memory");
-#endif
-                static uint64_t s_eop_logs = 0;
-                if (++s_eop_logs <= 5 || (s_eop_logs % 120) == 0) {
-                    fprintf(stderr, "[ps4-gnm-metal] %s EVENT_WRITE_EOP: dst=0x%llx data_sel=%u val=0x%llx int_sel=%u (total=%llu)\n",
-                            source_tag, (unsigned long long)dst_addr, data_sel, (unsigned long long)write_val, int_sel, (unsigned long long)s_eop_logs);
-                }
+            if (int_sel == 1 && data_sel != 0) {
+                LogEopRejection("IRQ-only event has a data write", source_tag,
+                                dst_addr, data_sel, int_sel);
+                break;
             }
-            ps4_gnm_notify_eop();
+            if (int_sel > 2 || data_sel > 5 || (data_sel != 0 && dst_addr == 0)) {
+                LogEopRejection("unsupported fields", source_tag, dst_addr,
+                                data_sel, int_sel);
+                break;
+            }
+
+            size_t write_size = 0;
+            if (data_sel == 1) {
+                write_val = payload[3];
+                write_size = sizeof(uint32_t);
+            } else if (data_sel == 2) {
+                if (payload_dw < 5) {
+                    LogEopRejection("64-bit data has no high DWORD", source_tag,
+                                    dst_addr, data_sel, int_sel);
+                    break;
+                }
+                write_val = (uint64_t)payload[3] | ((uint64_t)payload[4] << 32);
+                write_size = sizeof(uint64_t);
+            } else if (data_sel == 3) {
+                const auto now = std::chrono::steady_clock::now().time_since_epoch();
+                write_val = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+                write_size = sizeof(uint64_t);
+            } else if (data_sel == 4) {
+                const uint64_t cpu_frequency = sceKernelGetTscFrequency();
+                const uint64_t gpu_frequency_hz = sceGnmGetGpuCoreClockFrequency();
+                const uint64_t cpu_ticks = sceKernelReadTsc();
+                if (cpu_frequency == 0 || gpu_frequency_hz == 0) {
+                    LogEopRejection("performance counter frequency is zero", source_tag,
+                                    dst_addr, data_sel, int_sel);
+                    break;
+                }
+                write_val = (uint64_t)(((__uint128_t)cpu_ticks * gpu_frequency_hz) /
+                                       cpu_frequency);
+                write_size = sizeof(uint64_t);
+            } else if (data_sel == 5) {
+                LogEopRejection("GDS memory store is unavailable", source_tag,
+                                dst_addr, data_sel, int_sel);
+                break;
+            }
+
+            // EVENT_WRITE_EOP is a GPU completion boundary. This Metal backend
+            // records commands on the CPU, so finish preceding GPU work before
+            // publishing the guest label or waking its graphics event queue.
+            if (!CompleteMetalWorkForEop(source_tag)) break;
+            if (write_size && !WriteEopGuestMemory(ctx, dst_addr, write_val, write_size)) {
+                LogEopRejection("guest label range is not writable", source_tag,
+                                dst_addr, data_sel, int_sel);
+                break;
+            }
+            if (write_size) {
+                g_last_eop_dst.store(dst_addr, std::memory_order_relaxed);
+                g_last_eop_val.store(write_val, std::memory_order_release);
+            }
+            if (int_sel != 0) ps4_gnm_notify_eop();
+
+            const uint64_t completed = ++g_eop_completion_count;
+            if (completed <= 5 || (completed % 120) == 0) {
+                fprintf(stderr,
+                        "[gpu-sync] EVENT_WRITE_EOP completed: source=%s dst=0x%llx "
+                        "data_sel=%u val=0x%llx int_sel=%u total=%llu\n",
+                        source_tag, (unsigned long long)dst_addr, data_sel,
+                        (unsigned long long)write_val, int_sel,
+                        (unsigned long long)completed);
+            }
         }
         break;
     }

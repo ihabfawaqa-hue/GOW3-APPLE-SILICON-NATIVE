@@ -1,12 +1,13 @@
 # Engineering decisions
 
-Updated: 2026-10-23.
+Updated: 2026-10-24.
 
 | Decision | Rationale | Status |
 |---|---|---|
 | Preserve the existing native ARM64 CPU/runtime. | The current binary runs natively on Apple Silicon and reaches the opening sequence. | Active |
 | Make the GoW3-adapted shadPS4 video core the target production GPU owner. | Exact candidate commit `b907d8a9f2324ba5f514fbfe7de803e027c6ca26`, shadPS4 base `b4e7ae776071ceb1dd35004577a8719481e1d258`; three required game-specific regressions pass, and full standalone CMake target builds arm64. Candidate commit `71d70a6` now passes KosmicKrisp presenter initialization and GNM registration in isolation. | Approved; runtime ABI/memory integration and teardown pending |
 | Keep custom Metal as a diagnostic comparison backend. | The default run reproduces the post-splash corruption. Enabling its optional GCN-to-MSL path produced mostly black frames and logged MSAA texture translation fallbacks for three shader pairs. This path is useful for diagnostics but is not a correctness oracle or the production backend. | Active |
+| Gate active Metal EOP visibility on actual command-buffer completion. | The previous parser wrote guest EOP labels and posted the GNM event while only decoding PM4. The revised path ends active encoders, commits and waits for the preceding Metal command buffer, then performs checked release stores and raises only the requested interrupt. It implements the GPU-clock and performance-counter EOP data selections; `sceGnmGetGpuCoreClockFrequency` now returns the selected 800/911 MHz clock in hertz, matching the pinned source. Unsupported GDS stores are explicit and rate-limited. A bounded PS4 Pro run sampled 6,240 completed EOP operations without rejections, but the captured post-splash frame remains a black/white split. This is a correctness guard for the current comparison backend, not a promotion of Metal or proof of the candidate Vulkan contract. | Implemented and bounded-run verified |
 | Do not route through the existing `gow3gpu_bridge.cpp` as-is. | It is a placeholder with fabricated NIDs, no runtime callers, an in-memory map that does not own guest memory, and forwarding back to Metal. | Active |
 | Keep the vendored shadPS4 shader recompiler separate from the full GPU backend. | Its GCN-to-SPIR-V frontend can be useful, but its current MSL integration cannot replace the Vulkan GPU resource and synchronization layers. | Active |
 | Keep the optional `GOW3_GCN=1` GCN-to-MSL path diagnostic-only. | A bounded run translated its latest 512 draw events but produced black output with a large yellow polygon; three actual fragment shader pairs still fall back on multisampled textures. The translator's Metal texture path accepts only Color2D and does not reproduce full GPU resource/cache semantics. | Tested; not promoted |

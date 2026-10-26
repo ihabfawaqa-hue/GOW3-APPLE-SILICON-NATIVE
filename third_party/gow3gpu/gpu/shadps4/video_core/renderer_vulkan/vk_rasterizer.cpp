@@ -722,6 +722,12 @@ bool Rasterizer::PendingWriteOverlaps(VAddr address, u64 size) {
     return false;
 }
 
+// GOW3_SPEC_STATS=1: constant-ring work on the draw recording thread per frame: time in
+// CollectRingBindings, buffers copied, bytes, and how many copies repeat an (address, size) already
+// copied in the same submission (an upper bound for what de-duplicating them could save).
+std::atomic<u64> g_gow3_ring_ns, g_gow3_ring_calls, g_gow3_ring_copies, g_gow3_ring_bytes,
+    g_gow3_ring_dups;
+
 void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDraw* prepared,
                            boost::container::static_vector<RingBinding, Shader::NUM_BUFFERS>& out) {
     const PreparedStage* prepared_stage = nullptr;
@@ -737,7 +743,27 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     }
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
                                         instance.UniformMinAlignment());
+    static const bool ring_stats = std::getenv("GOW3_SPEC_STATS") != nullptr;
+    const auto ring_start = ring_stats ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
+    if (ring_stats) {
+        g_gow3_ring_calls.fetch_add(1, std::memory_order_relaxed);
+    }
     const auto copy = [&](u32 index, const void* source, VAddr address, u64 size) {
+        if (ring_stats) {
+            struct Seen {
+                u64 address, size, epoch;
+            };
+            static thread_local std::array<Seen, 1024> seen{};
+            const u64 epoch = Gow3Stats::submission_epoch.load(std::memory_order_relaxed);
+            auto& entry = seen[((address >> 4) ^ (size * 0x9E3779B1ull)) % seen.size()];
+            if (!source && entry.address == address && entry.size == size && entry.epoch == epoch) {
+                g_gow3_ring_dups.fetch_add(1, std::memory_order_relaxed);
+            }
+            entry = {address, size, epoch};
+            g_gow3_ring_copies.fetch_add(1, std::memory_order_relaxed);
+            g_gow3_ring_bytes.fetch_add(size, std::memory_order_relaxed);
+        }
         const auto offset = constant_ring->Allocate(size, alignment);
         if (!offset) {
             return;
@@ -779,6 +805,12 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             continue;
         }
         copy(index, nullptr, address, size);
+    }
+    if (ring_stats) {
+        g_gow3_ring_ns.fetch_add(
+            static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - ring_start).count()),
+            std::memory_order_relaxed);
     }
 }
 

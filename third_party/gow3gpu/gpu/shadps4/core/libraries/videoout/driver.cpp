@@ -45,6 +45,7 @@ extern std::atomic<u64> g_gow3_capture_ns, g_gow3_async_ns, g_gow3_compile_wait_
 extern std::atomic<u64> g_gow3_snapshot_ns, g_gow3_guest_wait_ns;
 extern std::atomic<u64> g_gow3_getpipe_ns, g_gow3_key_ns, g_gow3_program_ns, g_gow3_spec_ns;
 extern std::atomic<u64> g_gow3_getpipe_calls, g_gow3_prepared_hits, g_gow3_program_calls;
+extern std::atomic<u64> g_gow3_ring_ns, g_gow3_ring_calls, g_gow3_ring_copies, g_gow3_ring_bytes, g_gow3_ring_dups;
 extern std::atomic<u32> g_gow3_pending_draws;
 } // namespace Vulkan
 
@@ -322,6 +323,19 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
     return 0;
 }
 
+// gow3: GOW3_IMMEDIATE_BUFFER_RELEASE=1 gives a display buffer back to the guest as soon as the
+// presenter has copied it, instead of at the vblank tick that shows its successor. The PS4 holds a
+// buffer until then because the scanout reads it; this port presents from a private copy, so the
+// guest's next frame can render into it at once. Without it the GPU command thread waits on the
+// buffer label (measured: about 15 ms per wait in heavy scenes, the thread blocked on label != 1).
+static bool EarlyBufferRelease() {
+    static const bool enabled = [] {
+        const char* env = std::getenv("GOW3_IMMEDIATE_BUFFER_RELEASE");
+        return env && env[0] && env[0] != '0';
+    }();
+    return enabled;
+}
+
 void VideoOutDriver::Flip(const Request& req) {
     // Update HDR status before presenting, then present the frame (gow3: on the swap thread).
     RunPresenter([this, frame = req.frame, hdr = req.port->is_hdr,
@@ -586,6 +600,13 @@ void VideoOutDriver::Flip(const Request& req) {
                             Vulkan::g_gow3_program_ns.exchange(0) / 1e6 / f,
                             Vulkan::g_gow3_program_calls.exchange(0) / f,
                             Vulkan::g_gow3_spec_ns.exchange(0) / 1e6 / f);
+                std::printf("Ring stats per frame: CollectRingBindings %.2f ms (%.0f calls), %.0f buffers "
+                            "copied (%.2f MB), %.0f repeat an (address, size) of the same submission\n",
+                            Vulkan::g_gow3_ring_ns.exchange(0) / 1e6 / f,
+                            Vulkan::g_gow3_ring_calls.exchange(0) / f,
+                            Vulkan::g_gow3_ring_copies.exchange(0) / f,
+                            Vulkan::g_gow3_ring_bytes.exchange(0) / 1048576.0 / f,
+                            Vulkan::g_gow3_ring_dups.exchange(0) / f);
             }
             presenter->GetRasterizer().GetPipelineCache().ReportCompilerStats();
             Vulkan::WaitDiagnostics::Report();
@@ -645,8 +666,10 @@ void VideoOutDriver::Flip(const Request& req) {
         }
     }
 
-    // Reset prev flip label
-    if (port->prev_index != -1) {
+    // Reset prev flip label. With GOW3_IMMEDIATE_BUFFER_RELEASE the label was released when the
+    // frame was prepared, and the guest may already have locked the buffer again for a newer flip:
+    // resetting it here would break that flip's "label == 1" check (Out of order flip IRQ).
+    if (port->prev_index != -1 && !EarlyBufferRelease()) {
         port->buffer_labels[port->prev_index] = 0;
         port->SignalVoLabel();
     }
@@ -706,6 +729,12 @@ void VideoOutDriver::SubmitFlipInternal(VideoOutPort* port, s32 index, s64 flip_
         ASSERT_MSG(buffer.group_index >= 0, "Trying to flip an unregistered buffer!");
         const auto& group = port->groups[buffer.group_index];
         frame = presenter->PrepareFrame(group, buffer.address_left);
+        // The copy into the frame is recorded before anything the guest renders next into this
+        // buffer, and both go through the same draw scheduler in order.
+        if (EarlyBufferRelease() && port->buffer_labels) {
+            port->buffer_labels[index] = 0;
+            port->SignalVoLabel();
+        }
     }
 
     {

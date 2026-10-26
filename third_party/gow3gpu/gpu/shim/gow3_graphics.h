@@ -74,8 +74,11 @@ inline int EffectiveFps(int limit, int engine_fps) {
     return limit == 0 || limit > engine_fps ? engine_fps : limit;
 }
 
-/// The present thread's frame limit: never above the engine rate the patches applied, since the
-/// engine steps a fixed time per frame and faster flips speed the game up. 0 stays vblank paced.
+/// The present thread's frame limit: never above the engine rate the patches applied. The engine's
+/// delta time is the real time between frames, clamped to at least 1/max_fps (59.94 unpatched), so below
+/// that rate the game runs in real time at any frame rate (measured, see
+/// docs/engineering/ENGINE_TIMESTEP_20261026.md) and above it faster flips speed the game up.
+/// 0 stays vblank paced.
 inline int PresentLimit(int limit, int engine_fps) {
     return limit == 0 ? 0 : EffectiveFps(limit, engine_fps);
 }

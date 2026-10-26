@@ -664,6 +664,37 @@ void shim_sceVideoOutSubmitFlip(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
+// PS4_ENGINE_DT_LOG=1 (diagnostic): at most every 50 ms, from guest-main's per-frame sceGnmSubmitDone,
+// prints the engine's frame-timer state read from guest memory. The addresses are those of the CUSA01623
+// image this port is built from. fn_0x1ef8c0 is the per-frame timer: it reads the TSC clock, keeps the
+// elapsed ticks at 0x1a77f40, converts them to frames of 1/max_fps (59.94) clamped to [1, 4], averages the
+// resulting dt over the last 8, 16 or 30 frames (0x3cdca0) and writes the time-scaled delta vector the game
+// systems read to 0x3cdcb0. "real" against "dt" shows whether game time follows real time.
+void ps4_engine_dt_log(GuestContext *ctx) {
+    static int on = -1;
+    if (on < 0) on = getenv("PS4_ENGINE_DT_LOG") != NULL;
+    if (!on || !ctx->mem_base) return;
+    static uint64_t last_ns;
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const uint64_t now = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+    if (now - last_ns < 50000000ull) return;
+    last_ns = now;
+    const uint8_t *m = (const uint8_t *)ctx->mem_base;
+    float max_fps, smooth, dtv[4];
+    int32_t flag, mode;
+    uint64_t delta_ticks;
+    memcpy(&max_fps, m + 0x3cdc80, 4);
+    memcpy(&smooth, m + 0x3cdca0, 4);
+    memcpy(dtv, m + 0x3cdcb0, 16);
+    memcpy(&mode, m + 0x1a77f34, 4);
+    memcpy(&delta_ticks, m + 0x1a77f40, 8);
+    memcpy(&flag, m + 0x1a77f50, 4);
+    fprintf(stderr, "[engine-dt] t=%.3f real %.2f ms | smoothed dt %.2f ms | dt vector %.2f %.2f %.2f %.2f ms | max_fps %.2f flag %d mode %d\n",
+            (double)now / 1e9, (double)delta_ticks / 2130000.0, smooth * 1000.0, dtv[0] * 1000.0, dtv[1] * 1000.0,
+            dtv[2] * 1000.0, dtv[3] * 1000.0, max_fps, flag, mode);
+}
+
 void shim_sceVideoOutGetFlipStatus(GuestContext *ctx) {
     int32_t handle = (int32_t)ctx->rdi;
     uint64_t statusGuest = ctx->rsi;

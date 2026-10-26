@@ -2265,7 +2265,10 @@ void shim_sceGnmSubmitAndFlipCommandBuffersForWorkload(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
+void ps4_engine_dt_log(GuestContext *ctx); // ps4_videoout.c: PS4_ENGINE_DT_LOG diagnostic
+
 void shim_sceGnmSubmitDone(GuestContext *ctx) {
+  ps4_engine_dt_log(ctx);
     (void)ctx;
     ctx->rax = (uint64_t)(int64_t)sceGnmSubmitDone();
     SHIM_RETURN();

@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define ORBIS_VIDEODEC_ERROR_API_FAIL 0x80C10000
 #define ORBIS_VIDEODEC_ERROR_CODEC_TYPE 0x80C10001
@@ -35,6 +36,41 @@
 #define PS4_VIDEODEC_HANDLE_SLOT_BITS 8
 #define PS4_VIDEODEC_HANDLE_SLOT_MASK ((1ULL << PS4_VIDEODEC_HANDLE_SLOT_BITS) - 1)
 #define PS4_VIDEODEC_HANDLE_GENERATION_MASK ((1ULL << (64 - PS4_VIDEODEC_HANDLE_SLOT_BITS)) - 1)
+
+// PS4_VIDEODEC_LOG=1: every 2 s, the access units the guest sent, the pictures that came back
+// and the time one decode call took (decoder, conversion and copy into guest memory), so a
+// movie that cannot keep its frame rate shows up as pictures/s below the stream's rate.
+static double videodec_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec / 1e6;
+}
+
+static void videodec_log_call(int have_frame, double call_ms) {
+  static int enabled = -1;
+  static double window_start, sum_ms, max_ms;
+  static unsigned calls, pictures;
+  if (enabled < 0) {
+    const char *e = getenv("PS4_VIDEODEC_LOG");
+    enabled = e && *e && strcmp(e, "0") != 0;
+  }
+  if (!enabled) return;
+  const double now = videodec_now_ms();
+  if (window_start == 0) window_start = now;
+  ++calls;
+  pictures += have_frame ? 1u : 0u;
+  sum_ms += call_ms;
+  if (call_ms > max_ms) max_ms = call_ms;
+  if (now - window_start >= 2000.0) {
+    fprintf(stderr,
+            "[videodec] %.2f s: %u access units, %u pictures (%.1f/s), call mean %.2f ms, max %.2f ms\n",
+            (now - window_start) / 1e3, calls, pictures, pictures * 1e3 / (now - window_start),
+            sum_ms / calls, max_ms);
+    window_start = now;
+    sum_ms = max_ms = 0;
+    calls = pictures = 0;
+  }
+}
 
 _Static_assert(sizeof(Ps4VideodecConfigInfo) == 40,
                "PS4 Videodec config ABI size changed");
@@ -570,6 +606,7 @@ static int32_t decode_one(GuestContext *ctx, uint64_t control_addr,
   uint64_t fallback_pts = flush ? 0 : input.pts;
   int have_frame = 0;
   pthread_mutex_lock(&g_decoder_mutex);
+  const double call_start_ms = videodec_now_ms();
   Ps4VideodecInstance *instance = find_instance_locked(control.handle);
   if (!instance) {
     result = (int32_t)ORBIS_VIDEODEC_ERROR_HANDLE;
@@ -616,6 +653,7 @@ static int32_t decode_one(GuestContext *ctx, uint64_t control_addr,
                              pixels_size);
     }
   }
+  if (!flush) videodec_log_call(have_frame, videodec_now_ms() - call_start_ms);
   pthread_mutex_unlock(&g_decoder_mutex);
   av_frame_free(&frame);
   av_packet_free(&packet);

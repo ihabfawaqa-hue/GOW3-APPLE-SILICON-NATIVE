@@ -147,6 +147,11 @@ corrupt the chunk (a bad closure pointer, `0x20000`) or the Metal encoder (an en
 sites fit. `GOW3_RECORDING_CHECK=1` reported no conflict in the one run I made with it, and did not crash: it may
 change the timing.
 
+**Status of the toggle A/B.** I started it (`docs/handoff/bench/ab_cut.sh`, 10 rounds of base, `DrawPipeline`
+off, `ThreadedRecording` off) but every run was blocked at start because the external game drive was not mounted.
+Nothing was measured; the empty results were discarded and the script now stops at once when the game files are
+missing. It still has to be run with the drive connected (about 3 hours).
+
 **Next steps.**
 1. Repeat default runs until one crashes with the new handler, to get the PC and registers.
 2. A/B with the toggle file (`GOW3_TOGGLE_FILE`): `DrawPipeline` (bit 37 = 137438953472) and `ThreadedRecording`

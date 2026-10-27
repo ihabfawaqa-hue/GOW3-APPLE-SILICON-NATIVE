@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdio>
+#include <cstdlib>
 #include "common/logging/classes.h"
 #include "shader_recompiler/info.h"
 #include "shader_recompiler/ir/basic_block.h"
@@ -97,6 +99,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
     }
 
     std::vector<IR::Inst*> worklist;
+    u32 non_uniform{}; // GOW3_WAVE64_CENSUS: found, but left alone in divergent control flow
     const auto uniform_blocks = FindUniformBlocks(program);
     for (IR::Block* block : program.blocks) {
         const bool is_uniform = std::ranges::contains(uniform_blocks, block);
@@ -104,6 +107,7 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
             if (is_uniform) {
                 worklist.push_back(&inst);
             } else {
+                ++non_uniform;
                 LOG_WARNING(Render_Recompiler, "{} instruction in non uniform control flow",
                             inst.GetOpcode());
             }
@@ -123,6 +127,20 @@ void LowerWave64BallotPass(IR::Program& program, const RuntimeInfo& runtime_info
                 worklist.push_back(&inst);
             }
         }
+    }
+    static const bool census = std::getenv("GOW3_WAVE64_CENSUS") != nullptr;
+    if (census && (!worklist.empty() || non_uniform)) {
+        u32 read_lane{}, ballot{}, lt_mask{};
+        for (const IR::Inst* inst : worklist) {
+            read_lane += inst->GetOpcode() == IR::Opcode::ReadLane;
+            ballot += inst->GetOpcode() == IR::Opcode::Ballot;
+            lt_mask += inst->GetOpcode() == IR::Opcode::GetAttributeU32;
+        }
+        std::fprintf(stderr,
+                     "[wave64] compute %ux%ux%u on subgroup %u: lowering %u ReadLane, %u Ballot, "
+                     "%u SubgroupLtMask; %u skipped in divergent flow\n",
+                     size_x, size_y, size_z, profile.subgroup_size, read_lane, ballot, lt_mask,
+                     non_uniform);
     }
     if (worklist.empty()) {
         return;

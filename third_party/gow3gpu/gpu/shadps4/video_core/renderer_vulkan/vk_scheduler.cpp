@@ -17,6 +17,7 @@
 
 #include "gow3_copy.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+#include "video_core/renderer_vulkan/vk_attachment_census.h"
 #include "gow3_toggles.h"
 #include "video_core/renderer_vulkan/vk_wait_diagnostics.h"
 #include "common/assert.h"
@@ -88,6 +89,9 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
     }
     is_rendering = true;
     render_state = new_state;
+    if (AttachCensus::Enabled()) [[unlikely]] {
+        AttachCensus::PassBegin(render_state);
+    }
 
     std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
     for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
@@ -206,6 +210,9 @@ void Scheduler::EndRendering(std::source_location caller) {
         }
     }
     is_rendering = false;
+    if (AttachCensus::Enabled()) [[unlikely]] {
+        AttachCensus::PassEnd(render_state);
+    }
     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
 }
 

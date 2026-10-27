@@ -347,7 +347,7 @@ private:
     using RenderTargetInfo = std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc>;
     std::array<RenderTargetInfo, AmdGpu::NUM_COLOR_BUFFERS> cb_descs;
     std::pair<VideoCore::ImageId, VideoCore::TextureCache::ImageDesc> db_desc;
-    std::array<u64, AmdGpu::NUM_COLOR_BUFFERS + 2> diagnostic_pass_targets{};
+    std::array<u64, AmdGpu::NUM_COLOR_BUFFERS + 3> diagnostic_pass_targets{};
     bool diagnostic_flush_after_draw{};
     VAddr last_display_address{}; ///< display buffer of the previous draw (0: not one)
     boost::container::static_vector<vk::DescriptorImageInfo, Shader::NUM_IMAGES> image_infos;

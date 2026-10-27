@@ -143,13 +143,33 @@ static void crash_handler(int sig, siginfo_t *si, void *ucontext) {
     fprintf(stderr,
             "\nFATAL: Signal %d at host address %p (no guest context)\n", sig,
             si->si_addr);
+#if defined(__APPLE__) && defined(__arm64__)
+    {
+      // A host thread (GPU, decoder, audio) faulted: its registers say which instruction.
+      arm_thread_state64_t *state = (arm_thread_state64_t *)&(((ucontext_t *)ucontext)->uc_mcontext->__ss);
+      Dl_info di;
+      const int named = dladdr((void *)state->__pc, &di) && di.dli_sname;
+      fprintf(stderr, "Host PC: 0x%llx (%s+0x%llx) lr=0x%llx fp=0x%llx sp=0x%llx\n",
+              (unsigned long long)state->__pc, named ? di.dli_sname : "?",
+              named ? (unsigned long long)(state->__pc - (uint64_t)(uintptr_t)di.dli_saddr) : 0ULL,
+              (unsigned long long)state->__lr, (unsigned long long)state->__fp,
+              (unsigned long long)state->__sp);
+      for (int i = 0; i < 29; i++) {
+        fprintf(stderr, "x%d=0x%llx ", i, (unsigned long long)state->__x[i]);
+        if ((i + 1) % 4 == 0) fprintf(stderr, "\n");
+      }
+      fprintf(stderr, "\n");
+    }
+#endif
     void *callstack[64];
     int frames = backtrace(callstack, 64);
     fprintf(stderr, "Call stack (%d frames):\n", frames);
     backtrace_symbols_fd(callstack, frames, 2);
   }
   fflush(stderr);
-  exit(1);
+  // Not exit(): its atexit handlers and static destructors wait for threads, one of which is the
+  // one that just crashed, and the process then lingered with no picture and a silent audio device.
+  _exit(1);
 }
 
 #define UNRESOLVED_BUCKETS 1024

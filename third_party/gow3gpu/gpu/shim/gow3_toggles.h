@@ -85,6 +85,9 @@ inline std::atomic<std::int64_t> hot_pages{0};
 /// Stall diagnostics (GOW3_FRAME_STATS): per-frame deltas printed for frames over 40 ms.
 inline std::atomic<std::uint64_t> images_registered{0};
 inline std::atomic<std::uint64_t> image_upload_bytes{0};
+/// GOW3_SPEC_STATS: TextureCache::GetSampler calls, those answered by the per-thread cache
+/// without taking the shared lock, and the time all calls took.
+inline std::atomic<std::uint64_t> sampler_lookups{0}, sampler_fast_hits{0}, sampler_ns{0};
 inline std::atomic<std::uint64_t> buffer_upload_bytes{0};
 inline std::atomic<int> gpu_thread_clock{-1}; ///< clockid_t of the GPU command thread
 inline std::atomic<unsigned long> gpu_thread_id{0}; ///< Windows thread id of the GPU command thread

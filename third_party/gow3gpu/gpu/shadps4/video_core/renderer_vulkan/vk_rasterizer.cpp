@@ -22,6 +22,7 @@
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/renderer_vulkan/vk_gpu_profiler.h"
+#include "video_core/renderer_vulkan/vk_attachment_census.h"
 #include "gow3_threads.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -1208,8 +1209,8 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset, const PreparedDraw* pre
 // work up to the next one). With MESA_KK_GPU_TIMES the driver then logs GPU time per pass.
 // Diagnostic only: it multiplies submissions.
 void Rasterizer::DiagnosticPassSubmit(const GraphicsPipeline* pipeline) {
-    // 1: submit when the render targets change. 2: also when the pixel shader changes (per-shader
-    // GPU time; the extra pass breaks add attachment loads and stores to each commit).
+    // 1: submit when the render targets change. 2: also when the vertex or pixel shader
+    // permutation changes. These diagnostic breaks add attachment loads and stores.
     static const int pass_submit = [] {
         const char* value = std::getenv("GOW3_DIAGNOSTIC_PASS_SUBMIT");
         return value && Scheduler::PassLabelsEnabled() ? std::atoi(value) : 0;
@@ -1217,7 +1218,7 @@ void Rasterizer::DiagnosticPassSubmit(const GraphicsPipeline* pipeline) {
     if (!pass_submit) {
         return;
     }
-    std::array<u64, AmdGpu::NUM_COLOR_BUFFERS + 2> targets{};
+    std::array<u64, AmdGpu::NUM_COLOR_BUFFERS + 3> targets{};
     for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS; ++cb) {
         targets[cb] = cb_descs[cb].first.index;
     }
@@ -1225,7 +1226,9 @@ void Rasterizer::DiagnosticPassSubmit(const GraphicsPipeline* pipeline) {
     const u64 ps_hash =
         pipeline->GetGraphicsKey().stage_hashes[static_cast<u32>(Shader::SwStage::Fragment)];
     if (pass_submit >= 2) {
-        targets.back() = ps_hash;
+        targets[AmdGpu::NUM_COLOR_BUFFERS + 1] = ps_hash;
+        targets[AmdGpu::NUM_COLOR_BUFFERS + 2] =
+            pipeline->GetGraphicsKey().stage_hashes[static_cast<u32>(Shader::SwStage::Vertex)];
     }
     // GOW3_DIAGNOSTIC_DRAW_PS=<hex>[,...]: draws of these pixel shaders get one commit each
     // (DrawRecord submits again after the draw), for their exact per-draw GPU time.
@@ -1498,6 +1501,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (auto* profiler = GpuProfiler::Get()) {
+        profiler->NoteDraw();
+    }
     scheduler.BeginRendering(state);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
@@ -1657,6 +1663,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     }
     UpdateDynamicState(pipeline, is_indexed);
     MarkPass(pipeline, state);
+    if (auto* profiler = GpuProfiler::Get()) {
+        profiler->NoteDraw();
+    }
     scheduler.BeginRendering(state);
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
@@ -3376,6 +3385,12 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                 attachment.image_layout = redirect.layout;
             }
         }
+        if (AttachCensus::Enabled()) [[unlikely]] {
+            AttachCensus::Register(attachment.image_view, image->image_uid, false,
+                                   reduced || color_redirected,
+                                   u64(image->info.size.width) * image->info.size.height *
+                                       image->info.num_samples);
+        }
     }
     for (u32 cb = state.num_color_attachments; cb < state.color_attachments.size(); ++cb) {
         state.color_attachments[cb] = {};
@@ -3450,6 +3465,12 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
                 attachment.image_layout = depth_redirect.layout;
                 redirect = depth_redirect;
             }
+        }
+        if (AttachCensus::Enabled()) [[unlikely]] {
+            AttachCensus::Register(attachment.image_view, image.image_uid, true,
+                                   reduced || depth_redirected,
+                                   u64(image.info.size.width) * image.info.size.height *
+                                       image.info.num_samples);
         }
     } else {
         state.depth_stencil_attachment = {};
@@ -3566,15 +3587,24 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
             label += " depth";
             describe(db_desc.first);
         }
+        const bool no_described_attachments = label == "pass";
         static const bool label_shader = [] {
             const char* value = std::getenv("GOW3_DIAGNOSTIC_PASS_SUBMIT");
             return value && std::atoi(value) >= 2;
         }();
         if (label_shader) {
-            label += fmt::format(" ps={:x}", pipeline->GetGraphicsKey().stage_hashes[static_cast<u32>(
-                                              Shader::SwStage::Fragment)]);
+            const auto& key = pipeline->GetGraphicsKey();
+            const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
+            const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+            // Put shader identifiers before attachment descriptions: the driver trace has
+            // a bounded label buffer and must retain these identifiers for large MRT passes.
+            label.insert(4, fmt::format(" vs_prog={:016x} vs_perm={:016x} ps_prog={:016x} ps_perm={:016x}",
+                                        vs.pgm_hash,
+                                        key.stage_hashes[u32(Shader::SwStage::Vertex)],
+                                        ps ? ps->pgm_hash : 0,
+                                        key.stage_hashes[u32(Shader::SwStage::Fragment)]));
         }
-        if (label == "pass") {
+        if (no_described_attachments) {
             // No texture-cache attachment: say what the pass does draw into.
             const auto& gkey = pipeline->GetGraphicsKey();
             label += fmt::format(" none {}x{} colors={} depth={} stencil={} mrt={:x} vs={:x} ps={:x}",
@@ -4196,6 +4226,7 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
     }
     const auto& vs = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto* ps = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+    const auto& graphics_key = pipeline->GetGraphicsKey();
     std::array<u64, AmdGpu::NUM_COLOR_BUFFERS + 6> parts{};
     parts[0] = state.width | u64(state.height) << 32;
     parts[1] = vs.pgm_hash;
@@ -4206,6 +4237,8 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
                             ? u64(texture_cache.GetImage(cb_descs[cb].first).info.pixel_format) + 1
                             : 0;
     }
+    parts[AmdGpu::NUM_COLOR_BUFFERS + 4] = graphics_key.num_samples;
+    parts[AmdGpu::NUM_COLOR_BUFFERS + 5] = state.num_layers;
     const u64 key = XXH3_64bits(parts.data(), sizeof(parts));
     profiler->Mark(key, [&] {
         std::string targets;
@@ -4215,8 +4248,8 @@ void Rasterizer::MarkPass(const GraphicsPipeline* pipeline, const RenderState& s
                            : std::string{"-"};
             targets += ' ';
         }
-        return fmt::format("pass {}x{} [{}] depth {} vs {:016x} ps {:016x}", state.width,
-                           state.height, targets,
+        return fmt::format("pass {}x{} samples {} layers {} [{}] depth {} first_vs {:016x} first_ps {:016x}",
+                           state.width, state.height, graphics_key.num_samples, state.num_layers, targets,
                            db_desc.first ? vk::to_string(
                                                texture_cache.GetImage(db_desc.first).info.pixel_format)
                                          : std::string{"-"},

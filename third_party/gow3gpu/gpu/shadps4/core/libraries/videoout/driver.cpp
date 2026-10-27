@@ -607,6 +607,12 @@ void VideoOutDriver::Flip(const Request& req) {
                             Vulkan::g_gow3_ring_copies.exchange(0) / f,
                             Vulkan::g_gow3_ring_bytes.exchange(0) / 1048576.0 / f,
                             Vulkan::g_gow3_ring_dups.exchange(0) / f);
+                const double lookups = double(Gow3Stats::sampler_lookups.exchange(0));
+                const double fast = double(Gow3Stats::sampler_fast_hits.exchange(0));
+                std::printf("Sampler stats per frame: GetSampler %.2f ms (%.0f calls, %.0f%% answered "
+                            "by the per-thread cache)\n",
+                            Gow3Stats::sampler_ns.exchange(0) / 1e6 / f, lookups / f,
+                            lookups ? 100.0 * fast / lookups : 0.0);
             }
             presenter->GetRasterizer().GetPipelineCache().ReportCompilerStats();
             Vulkan::WaitDiagnostics::Report();

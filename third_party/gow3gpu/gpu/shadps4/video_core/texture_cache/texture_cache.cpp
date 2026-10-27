@@ -14,6 +14,7 @@
 #include "core/memory.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
+#include "video_core/renderer_vulkan/vk_attachment_census.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
@@ -1373,10 +1374,48 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
                                      AmdGpu::BorderColorBuffer border_color_base,
                                      const bool is_depth, float extra_lod_bias) {
     // Compare and plain uses of one S# need separate samplers; so do extra LOD biases.
+    static const bool stats = std::getenv("GOW3_SPEC_STATS") != nullptr;
+    const auto start = stats ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const u64 hash = HashCombine(HashCombine(XXH3_64bits(&sampler, sizeof(sampler)), is_depth),
                                  u64(std::bit_cast<u32>(extra_lod_bias)));
 
-    std::scoped_lock lock{samplers_mutex};
+    // gow3: a draw looks up several samplers and most of them were seen a moment ago. Each thread
+    // remembers the ones it resolved in the current GC tick, so only the first use per sampler
+    // and tick takes the shared lock. The entry is the same key and handle the shared map gives,
+    // and it is dropped when the tick changes or any sampler is destroyed.
+    struct Slot {
+        const TextureCache* owner{};
+        u64 hash{};
+        u64 tick{};
+        u64 generation{};
+        vk::Sampler handle{};
+    };
+    thread_local std::array<Slot, 64> thread_samplers;
+    Slot& slot = thread_samplers[hash & 63];
+    const u64 tick = sampler_tick.load(std::memory_order_relaxed);
+    const u64 generation = sampler_generation.load(std::memory_order_acquire);
+    const auto finish = [&](vk::Sampler handle, bool fast) {
+        if (stats) {
+            Gow3Stats::sampler_lookups.fetch_add(1, std::memory_order_relaxed);
+            Gow3Stats::sampler_fast_hits.fetch_add(fast ? 1 : 0, std::memory_order_relaxed);
+            Gow3Stats::sampler_ns.fetch_add(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now() - start).count(),
+                std::memory_order_relaxed);
+        }
+        return handle;
+    };
+    // GOW3_SAMPLER_TLS=0 turns the per-thread cache off (A/B against the shared lookup).
+    static const bool thread_cache = [] {
+        const char* value = std::getenv("GOW3_SAMPLER_TLS");
+        return !(value && value[0] == '0');
+    }();
+    if (thread_cache && slot.owner == this && slot.hash == hash && slot.tick == tick &&
+        slot.generation == generation) {
+        return finish(slot.handle, true);
+    }
+
+    std::unique_lock lock{samplers_mutex};
     const auto [it, new_sampler] = samplers.try_emplace(hash, instance, sampler, border_color_base,
                                                         is_depth, extra_lod_bias);
     if (new_sampler) {
@@ -1384,8 +1423,12 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sampler,
     } else {
         sampler_lru_cache.Touch(it->second.lru_id, gc_tick);
     }
-
-    return it->second.Handle();
+    const vk::Sampler handle = it->second.Handle();
+    // Read under the lock: destroying samplers takes it too, so this generation is the one the
+    // handle belongs to.
+    slot = Slot{this, hash, tick, sampler_generation.load(std::memory_order_relaxed), handle};
+    lock.unlock();
+    return finish(handle, false);
 }
 
 void TextureCache::RegisterImage(ImageId image_id) {
@@ -1686,6 +1729,7 @@ void TextureCache::GarbageCollectSamplers() {
         const size_t lru_id = samplers.at(hash).lru_id;
         samplers.erase(hash);
         sampler_lru_cache.Free(lru_id);
+        sampler_generation.fetch_add(1, std::memory_order_release); // per-thread caches drop out
         return false;
     };
 
@@ -1703,6 +1747,7 @@ void TextureCache::GarbageCollectSamplers() {
 void TextureCache::RunGarbageCollector() {
     SCOPE_EXIT {
         ++gc_tick;
+        sampler_tick.store(gc_tick, std::memory_order_relaxed);
     };
     {
         std::scoped_lock lock{mutex};
@@ -1724,6 +1769,9 @@ void TextureCache::TouchImage(const Image& image) {
 void TextureCache::DeleteImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     CancelReadbacks(image.info.guest_address, image.info.guest_size);
+    if (Vulkan::AttachCensus::Enabled()) [[unlikely]] {
+        Vulkan::AttachCensus::Destroy(image.image_uid);
+    }
     // Reduced-size proxies of the image (scene scaling) go with it; they leaked before.
     if (image.scene_proxy && runtime.scene_targets) {
         runtime.scene_targets->Forget(image.image_uid);

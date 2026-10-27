@@ -47,6 +47,10 @@ public:
         WriteTimestamp(key);
     }
 
+    /// Count one recorded guest draw command in the current timestamp segment. Indirect
+    /// commands count once; their GPU-side draw count is not known here.
+    void NoteDraw();
+
     /// Whether `other` is the scheduler it records into (the presenter has its own).
     [[nodiscard]] bool Records(const Scheduler* other) const noexcept {
         return other == &scheduler;
@@ -58,7 +62,8 @@ public:
 private:
     GpuProfiler(const Instance& instance, Scheduler& scheduler);
     void WriteTimestamp(u64 key);
-    void Collect(u32 slice);
+    /// Returns false when the GPU has not completed the slice; never waits for it.
+    bool Collect(u32 slice);
     void Print();
 
     static constexpr u32 NumSlices = 4;
@@ -72,15 +77,21 @@ private:
     double period_ns = 1.0;
     u32 slice = 0;
     std::array<std::vector<u64>, NumSlices> keys; ///< label of each timestamp but the last
+    std::array<std::vector<u32>, NumSlices> segment_draws;
     std::array<u32, NumSlices> used{};
     std::array<bool, NumSlices> pending{};
+    std::array<bool, NumSlices> recording{};
     std::unordered_map<u64, std::string> described;
     struct Total {
         double ms = 0;
         u64 segments = 0;
+        u64 draws = 0;
     };
     std::unordered_map<u64, Total> totals;
     u64 frames = 0;
+    u64 skipped_slices = 0;
+    u64 invalid_segments = 0;
+    u64 unattributed_draws = 0;
     u64 current = 0;
     std::chrono::steady_clock::time_point window = std::chrono::steady_clock::now();
 };

@@ -540,6 +540,11 @@ private:
     std::array<FindImageCacheEntry, 1024> find_image_cache{};
     std::atomic<u64> registry_generation{0};
     std::mutex samplers_mutex;
+    /// gow3: GetSampler's per-thread cache holds a sampler only for the GC tick it was looked up
+    /// in and while no sampler has been destroyed: the first use per tick still takes the lock and
+    /// refreshes the LRU, so the collector never sees a sampler that is in use as old.
+    std::atomic<u64> sampler_tick{0};
+    std::atomic<u64> sampler_generation{0};
     std::mutex download_images_mutex;
     struct MetaDataInfo {
         MetaType type;

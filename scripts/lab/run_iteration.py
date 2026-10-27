@@ -807,7 +807,7 @@ def main() -> int:
         print(f"FIRST ERROR: {excerpt or build_result}")
         return 2
 
-    binary = BASE_DIR / "ps4_app"
+    binary = Path(os.environ.get("PS4_APP_BINARY", str(BASE_DIR / "ps4_app"))).expanduser().resolve()
     file_result = subprocess.run(["file", str(binary)], text=True, capture_output=True)
     lipo_result = subprocess.run(["lipo", "-info", str(binary)], text=True, capture_output=True)
     arch_text = file_result.stdout.strip() + "\n" + lipo_result.stdout.strip()
@@ -850,7 +850,7 @@ def main() -> int:
     if ps_result.returncode == 0:
         for line in ps_result.stdout.splitlines():
             fields = line.strip().split(None, 1)
-            if len(fields) == 2 and Path(fields[1].strip()).name == "ps4_app":
+            if len(fields) == 2 and Path(fields[1].strip()).name.startswith("ps4_app"):
                 try:
                     active_app_pids.append(int(fields[0]))
                 except ValueError:

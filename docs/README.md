@@ -23,6 +23,7 @@ an older statement.
 | [`engineering/SUBMIT_COALESCING_PROPOSAL_20261026.md`](engineering/SUBMIT_COALESCING_PROPOSAL_20261026.md) | Submit counts and why the first proposal was withdrawn |
 | [`engineering/METAL_ENCODERS_20261026.md`](engineering/METAL_ENCODERS_20261026.md) | Metal encoders per frame, tessellation, specialization cost |
 | [`engineering/AB_ARGON_20261026.md`](engineering/AB_ARGON_20261026.md) | Alternating A/B of the 2026-10-26 changes |
+| [`engineering/OPERATION_SPARTAN_REVIEW_20261027.md`](engineering/OPERATION_SPARTAN_REVIEW_20261027.md) | Current-code audit of the 2026-10-27 heavy-frame GPU report, benchmark correction, and profiling gap |
 | [`engineering/PERF_RESOLUTION_MATRIX.md`](engineering/PERF_RESOLUTION_MATRIX.md) | Resolution and performance matrix |
 | [`engineering/OPERATION_SPARTAN_FORENSIC_REPORT_20261026.pdf`](engineering/OPERATION_SPARTAN_FORENSIC_REPORT_20261026.pdf) | An external, AI-generated performance analysis. Many of its claims did not hold for the code; the documents above record which ones. |
 

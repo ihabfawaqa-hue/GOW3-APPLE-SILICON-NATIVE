@@ -1,6 +1,8 @@
 """Per-pass GPU time from MESA_KK_GPU_TIMES, over the gameplay flips of a GOW3_BENCHMARK_CSV.
 Usage: pass_gpu_times.py kk_times.csv bench.csv [last_n_flips]"""
 import csv, re, sys, collections
+print("WARNING: heuristic clock alignment and unfiltered gaps; use p0_capture.py and "
+      "p0_analyze.py for calibrated scene windows", file=sys.stderr)
 kk = []
 for line in open(sys.argv[1]):
     a, b, label = line.rstrip("\n").split(",", 2)

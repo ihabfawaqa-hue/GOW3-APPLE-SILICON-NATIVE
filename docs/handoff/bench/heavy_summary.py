@@ -1,7 +1,8 @@
-"""Summarize heavy-scene flips (more than --draws draws per flip) from bench_<tag>.csv files.
+"""Summarize per-flip timing from bench_<tag>.csv files.
 
-usage: heavy_summary.py [--draws N] tag [tag ...]   (tags with a trailing _N round suffix are pooled by
-the config name before it)
+By default, selects flips above 1500 draws. Use ``--draws N`` to change that
+threshold or ``--draw-range MIN:MAX`` to compare a bounded workload. Tags with
+a trailing _N round suffix are pooled by the config name before it.
 """
 import csv, re, statistics, sys
 from pathlib import Path
@@ -9,8 +10,20 @@ from pathlib import Path
 S = Path(__file__).resolve().parent
 args = sys.argv[1:]
 threshold = 1500
-if args[:1] == ["--draws"]:
+draw_range = None
+if args[:1] == ["--draw-range"]:
+    try:
+        low, high = (int(value) for value in args[1].split(":"))
+    except (IndexError, ValueError):
+        sys.exit("usage: heavy_summary.py [--draw-range MIN:MAX | --draws N] tag [tag ...]")
+    if low < 0 or high < low:
+        sys.exit("draw range must be nonnegative and MIN <= MAX")
+    draw_range = (low, high)
+    args = args[2:]
+elif args[:1] == ["--draws"]:
     threshold = int(args[1]); args = args[2:]
+if not args:
+    sys.exit("usage: heavy_summary.py [--draw-range MIN:MAX | --draws N] tag [tag ...]")
 pools = {}
 for tag in args:
     path = S / f"bench_{tag}.csv"
@@ -21,7 +34,8 @@ for tag in args:
     flips = []
     for p, c in zip(rows, rows[1:]):
         d = int(c["draws"]) - int(p["draws"])
-        if d > threshold:
+        selected = low <= d <= high if draw_range else d > threshold
+        if selected:
             flips.append(((int(c["time_ns"]) - int(p["time_ns"])) / 1e6, d,
                           (int(c["regmem_wait_ns"]) - int(p["regmem_wait_ns"])) / 1e6,
                           (int(c["submit_lock_ns"]) - int(p["submit_lock_ns"])) / 1e6))
@@ -32,7 +46,8 @@ for tag in args:
     print(f"  {tag:10s} {per_run}")
     pools.setdefault(cfg, []).extend(flips)
 print()
-print(f"heavy scene (> {threshold} draws/flip), pooled per configuration")
+selection = (f"draws {low}–{high}/flip" if draw_range else f"> {threshold} draws/flip")
+print(f"{selection}, pooled per configuration")
 print(f"{'config':8s} {'flips':>6s} {'mean ms':>8s} {'FPS':>6s} {'median':>7s} {'p95':>6s} {'regmem ms':>10s} {'submit-lock ms':>15s} {'draws':>6s}")
 for cfg, flips in pools.items():
     if not flips:

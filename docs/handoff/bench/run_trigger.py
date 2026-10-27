@@ -21,7 +21,12 @@ p = subprocess.Popen([sys.executable, "scripts/lab/iterate.py", "--mode", "smoke
 start = time.time(); run_dir = None
 for t in times:
     while time.time() - start < t:
+        if p.poll() is not None:
+            break
         time.sleep(0.5)
+    if p.poll() is not None:
+        print(f"run ended before the {t:g}s trigger")
+        break
     if run_dir is None:
         new = [d for d in runs.iterdir() if d not in before]
         run_dir = max(new, key=lambda d: d.stat().st_mtime) if new else None

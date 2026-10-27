@@ -87,10 +87,10 @@ shadPS4 video core to **Vulkan**, and Mesa's **KosmicKrisp** driver carries them
 |---|---|---|
 | Boot, menus, loading a save | ✅ Works | Verified on the M2 Air |
 | Gameplay | ✅ Works | Opening combat and a loaded Mount Olympus save were used for testing |
-| Frame rate, light scenes | ✅ About 60 FPS | About 700 draws per frame |
-| Frame rate, heavy scenes | ⚠️ About 30 to 45 FPS | 2,000+ draws per frame; the GPU is the limit |
+| Frame rate, lighter workloads | ⚠️ Up to 60 FPS observed | The A/B draw-count windows lack a verified gameplay image |
+| Frame rate, heavy scenes | ⚠️ About 30 to 45 FPS | GPU work is the leading hypothesis; current heavy-frame attribution is pending |
 | Audio: music, voices, effects | ✅ Works | ATRAC9 and MP3 |
-| Cutscene audio/video sync | ⚠️ Not fully solved | Audio can trail the picture |
+| Cutscene audio/video sync | ⚠️ Not fully solved | Audio can run ahead of or trail the picture |
 | Cutscene video | ⚠️ Unverified | Slice-threaded H.264 decode; not yet checked over a full cutscene |
 | Pipeline cache between launches | ✅ Works | Pipeline build time 28.6 s → 2.5 s on a warm cache |
 | Other Apple Silicon chips | ❓ Untested | Only an M2 has been used |
@@ -99,29 +99,33 @@ shadPS4 video core to **Vulkan**, and Mesa's **KosmicKrisp** driver carries them
 ### Benchmarks
 
 Measured on the machine above with Metal's HUD on and `docs/handoff/bench/`. Numbers depend on the
-scene, so rows are only comparable inside the same scene (the draws-per-flip column identifies it),
-and the machine was **not fully idle** (load average 2 to 5), so treat differences of a few FPS as
-noise.
+scene, so compare runs only after verifying that they show the same scene. Draws per flip alone do not
+identify a scene. The machine was **not fully idle** (load average 2 to 5), so treat differences of a
+few FPS as noise.
 
-**Light scene** (about 727 draws per frame; the 60 Hz display caps it):
+**High-draw candidate windows** (about 727 draws per frame; scene identity unverified):
 
 | Build | Runs | Mean FPS | 95th-percentile frame |
 |---|---|---|---|
 | Previous runtime | 1 | 50.1 | 33.4 ms |
 | This version, all configurations | 6 | 59.6 to 60.0 | 16.7 ms |
 
-**Heavy scene** (2,270 to 2,486 draws per frame; one run per configuration):
+**Heavy-scene candidate frames** (2,270 to 2,486 draws in the per-flip CSV; one run per configuration):
 
-| Configuration | Mean FPS | 95th-percentile frame |
-|---|---|---|
-| Guest TSO checks on | 39.4 | 33.4 ms |
-| TSO checks off + QoS switches | 41.0 | 33.4 ms |
-| + 2 draw-prep workers | 37.9 | 33.4 ms |
+| Configuration | Matching flips | Mean FPS | 95th-percentile frame |
+|---|---:|---:|---:|
+| Guest TSO checks on | 40 | 34.3 | 50.0 ms |
+| TSO checks off + QoS switches | 46 | 37.8 | 33.3 ms |
+| + 2 draw-prep workers | 68 | 38.5 | 33.4 ms |
 
-**Highest sustained gameplay frame rate: 60.0 FPS** (display-capped, light scene). In the heavy scene
-this build runs about 38 to 41 FPS, in line with the 38 to 45 FPS recorded earlier. The heavy-scene
-differences are single samples inside the run-to-run noise, so they do not show that any switch helps.
-Full tables, loads and caveats: [`docs/engineering/AB_ARGON_20261026.md`](docs/engineering/AB_ARGON_20261026.md).
+The 60 FPS windows above are not verified gameplay: some occurred during startup, and the scheduled
+late screenshot was requested after the run had ended. Earlier gameplay notes report up to about
+45 FPS; a visually verified current-build gameplay maximum still needs measurement. In the heavy-scene
+candidate slice, selected frames average 34.3 to 38.5 FPS. The earlier 39.4, 41.0 and 37.9 FPS
+figures were computed from the last 300 gameplay-candidate flips, whose draw counts ranged from about
+500 to more than 5,000; they were not heavy-scene-only measurements. Each configuration still has
+only one run and the matching sample counts are small, so these results do not show that any switch
+helps. Full filtering method, loads and caveats: [`docs/engineering/AB_ARGON_20261026.md`](docs/engineering/AB_ARGON_20261026.md).
 
 ## How it works
 
@@ -161,17 +165,18 @@ Be aware of these before you try it:
 - **The guest code must be generated from your own game dump first.** The build needs
   `guest_image.bin` and `code_NNN.s`, which the translator
   [PS4Recomp](https://github.com/wie-project/PS4Recomp) (a Go program) produces from your copy of the
-  game's executable. It is included here as a pinned submodule, `third_party/PS4Recomp`. The generation has not been
-  re-run that generation from a clean checkout, and the exact flags used for the shipped inputs were not
-  recorded, so treat the steps under [Building](#building) as unverified end to end. These files are
-  derived from the game, so they are never part of this repository.
+  game's executable. It is included here as a pinned submodule, `third_party/PS4Recomp`. Guest-code
+  generation has not been reproduced from a clean checkout, and the exact flags used for the shipped
+  inputs were not recorded, so treat the steps under [Building](#building) as unverified end to end.
+  These files are derived from the game, so they are never part of this repository.
   [`docs/TRANSLATOR_INTERFACE.md`](docs/TRANSLATOR_INTERFACE.md) documents what the build expects.
-- **Heavy scenes are GPU-bound.** In scenes with 2,000+ draws per frame the M2 Air runs about 30 to
-  45 FPS. Sustained load also heats a fanless machine, which lowers clocks over time.
+- **Heavy scenes remain below 60 FPS.** Prior runs range from about 30 to 45 FPS, depending on the
+  scene and sustained thermal state. GPU work is the leading bottleneck hypothesis, but the current
+  heavy-scene per-pass timing capture is still missing; see the [2026-10-27 forensic review](docs/engineering/OPERATION_SPARTAN_REVIEW_20261027.md).
 - **Only one machine has been tested:** an M2 MacBook Air with 16 GB. Other chips, other memory sizes
   and other macOS versions are unverified.
-- **Cutscene audio can trail the picture**, and the H.264 cutscene path has not been verified end to
-  end after the threading change.
+- **Cutscene audio can run ahead of or trail the picture**, and the H.264 cutscene path has not been
+  verified end to end after the threading change.
 - **No sparse buffer residency.** Neither KosmicKrisp nor MoltenVK exposes it, so the video core uses a
   range-backed fallback that has not been validated against every guest resource.
 - **The runtime reports PS4 Pro mode while the GPU library assumes the base console.** No visible
@@ -396,9 +401,10 @@ Environment variables override the file.
 | `PS4_VIDEODEC_THREADS` | 4 | H.264 slice-decoding threads (`1` is single-threaded) |
 | `PS4_AUDIO_PACING` | `device` | `deadline` selects wall-clock output pacing |
 
-Defaults are the values measured best on an M2 Air. Several alternatives were tried and were worse
-(for example lower QoS for the job workers, or deadline audio pacing), so read
-`docs/engineering/DECISIONS.md` before changing one.
+These defaults reflect the accumulated M2 Air experiments; the latest heavy-scene A/B did not prove a
+win for the TSO, QoS, or draw-preparation variants. Several other alternatives were measured as worse
+(for example lower job-worker QoS or deadline audio pacing). Read `docs/engineering/DECISIONS.md`
+before changing a default, and treat the performance table above as the current evidence.
 
 ## Diagnostics and profiling
 

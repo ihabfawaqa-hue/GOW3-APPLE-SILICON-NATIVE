@@ -1,5 +1,9 @@
 # Check of the pasted forensic report (2026-10-26, second report)
 
+Later benchmark audit: draw count alone does not confirm that a run reached the stated gameplay
+scene. The 2026-10-26 A/B's late frame trigger was scheduled after its 250-second runtime ended;
+see [the updated A/B notes](AB_ARGON_20261026.md) for the correction.
+
 Every claim was checked against the code. "Applied" means a change was made.
 
 | Claim | Verdict | Evidence |

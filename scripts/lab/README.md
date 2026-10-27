@@ -38,31 +38,43 @@ during game gaps. A partial label ranking cannot establish the most expensive fa
 across the whole workload. Instruments frame assignments and guest flip intervals are
 also different from actual display presentation times. Keep all exported tables local.
 
-## Per-pass GPU time (KosmicKrisp commit feedback)
+## GPU attribution (KosmicKrisp commit feedback)
 
-Instruments recorded encoder labels for only ~5% of GPU busy time. Exact per-pass GPU time
-comes from the driver instead. Apply `patches/kosmickrisp-diagnostics.patch` to the Mesa tree
-(it adds `MESA_KK_GPU_TIMES=<file>`: one line per Metal commit with GPU start/end and the command
-buffer's name), rebuild and install the runtime, then run with:
+Instruments recorded encoder labels for only ~5% of GPU busy time in the earlier trace. The
+opt-in driver patch adds `MESA_KK_GPU_TIMES=<file>`: one line per Metal command-buffer commit
+with GPU start/end and the Vulkan command buffer's debug name. Apply
+`patches/kosmickrisp-diagnostics.patch` to the Mesa tree and build a separate diagnostic driver.
+The P0 runner records the clock offset, runtime/driver hashes and a scene-triggered frame capture:
 
 ```sh
-GOW3_METAL_PASS_LABELS=1 GOW3_DIAGNOSTIC_PASS_SUBMIT=1 MESA_KK_GPU_TIMES=kk_times.csv \
-GOW3_BENCHMARK_CSV=bench.csv
-python3 scripts/lab/pass_gpu_times.py kk_times.csv bench.csv 300
+python3 scripts/lab/p0_capture.py --mode passes --seconds 260
+# Inspect the selected frame and pass trace, then analyze its P0 output directory:
+python3 scripts/lab/p0_analyze.py /path/to/p0/run --scene-verified
 ```
 
 `GOW3_DIAGNOSTIC_PASS_SUBMIT=1` submits whenever the render targets change (before the draw
-binds anything), so each commit holds one pass plus the work up to the next. It multiplies
-submissions; use it only for attribution. `GOW3_PERF_DIAG=1` also prints `Pass end:` lines:
+binds anything), attempting to isolate one pass plus surrounding work in each commit. Other
+flushes, compute, copies and GPU overlap mean those intervals are not necessarily exclusive
+per-pass timings. It multiplies submissions; use it only for attribution and compare with a
+non-instrumented run. `GOW3_PERF_DIAG=1` also prints `Pass end:` lines:
 where render passes were ended, and how often the same pass resumed right after (a split).
 
-`GOW3_DIAGNOSTIC_PASS_SUBMIT=2` also submits when the pixel shader changes and adds `ps=<hash>`
-to the label (per-shader GPU time; the extra pass breaks add attachment loads and stores).
+`GOW3_DIAGNOSTIC_PASS_SUBMIT=2` also submits when the vertex or pixel shader permutation changes
+and puts both guest program hashes and permutation keys in the label. The extra pass breaks add
+attachment loads and stores, so these timings describe an instrumented workload.
 Guest compute dispatches get commits of their own (`compute cs=<hash>`) in both modes.
 The driver patch also adds `MESA_KK_MSL_DIR=<dir>` (each compiled shader's Metal source) and
 `MESA_KK_CAPTURE_FRAME=1` with `MESA_KK_CAPTURE_TRIGGER=<file>` (a one-frame Metal capture;
 currently it crashes in Apple's GPUToolsCapture on stop with KosmicKrisp's Metal 4 argument
 tables).
 
-Judge progression at 250 s: the second intro movie ends at ~115–120 s when an auto-press skips
-it and at ~171–177 s when it plays in full.
+The P0 runner triggers a frame capture once a rolling draw-count threshold is met. Draw count is
+only a candidate signal: inspect the framebuffer and pass trace before confirming the scene. It
+uses a fresh lab save and keeps Metal's HUD on. The analyzer compares the recorded Metal and CPU
+clock anchors, clips GPU intervals to the selected flip windows, and reports overlapping time;
+it does not claim exact per-frame attribution. The older `pass_gpu_times.py` aligns the last GPU
+commit to the last flip heuristically and can include unselected gaps, so its output must not be
+used as a current heavy-scene result.
+
+In earlier runs the second intro movie ended around 115–120 s when skipped and 171–177 s when it
+played in full; these timings are not a guarantee that a new run has reached gameplay.

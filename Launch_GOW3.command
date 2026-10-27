@@ -28,5 +28,6 @@ if [ ! -d "$GOW3_DIR" ]; then
     exit 1
 fi
 
-chmod +x "./ps4_app"
-exec "./ps4_app" "$@"
+APP_BINARY="${PS4_APP_BINARY:-$DIR/ps4_app}"
+chmod +x "$APP_BINARY"
+exec "$APP_BINARY" "$@"

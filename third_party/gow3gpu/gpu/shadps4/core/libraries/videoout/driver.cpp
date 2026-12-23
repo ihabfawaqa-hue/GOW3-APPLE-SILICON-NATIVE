@@ -323,11 +323,12 @@ int VideoOutDriver::ChangeBufferAttribute(VideoOutPort* port, s32 attributeIndex
     return 0;
 }
 
-// gow3: GOW3_IMMEDIATE_BUFFER_RELEASE=1 gives a display buffer back to the guest as soon as the
-// presenter has copied it, instead of at the vblank tick that shows its successor. The PS4 holds a
-// buffer until then because the scanout reads it; this port presents from a private copy, so the
-// guest's next frame can render into it at once. Without it the GPU command thread waits on the
-// buffer label (measured: about 15 ms per wait in heavy scenes, the thread blocked on label != 1).
+// gow3: GOW3_IMMEDIATE_BUFFER_RELEASE=1 (enabled by default unless set to 0) gives a display
+// buffer back to the guest as soon as the presenter has copied it, instead of at the vblank tick
+// that shows its successor. The PS4 holds a buffer until then because the scanout reads it; this
+// port presents from a private copy, so the guest's next frame can render into it at once. Without
+// it the GPU command thread waits on the buffer label (measured: about 15 ms per wait in heavy
+// scenes, the thread blocked on label != 1).
 static bool EarlyBufferRelease() {
     static const bool enabled = [] {
         const char* env = std::getenv("GOW3_IMMEDIATE_BUFFER_RELEASE");

@@ -18,3 +18,20 @@ jobs:
           python-version: "3.12"
       - name: Run the test suite
         run: python3 -m unittest discover -s tests -v
+
+  native-media-tests:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install media development libraries
+        run: brew install ffmpeg pkg-config
+      - name: Exercise native audio, memory, and reordered H.264 decoding
+        run: |
+          bash scripts/lab/test_audio_dump.sh
+          bash scripts/lab/test_ajm_reinitialize.sh
+          python3 tests/test_guest_memory_contract.py
+          PS4_VIDEODEC_HWACCEL=0 python3 tests/test_videodec_h264.py
+          PS4_VIDEODEC_HWACCEL=1 python3 tests/test_videodec_h264.py

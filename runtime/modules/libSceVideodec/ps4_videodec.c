@@ -4,6 +4,7 @@
 #include <libavcodec/avcodec.h>
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
+#include <libavutil/hwcontext.h>
 #include <libswscale/swscale.h>
 
 #include <errno.h>
@@ -47,9 +48,9 @@ static double videodec_now_ms(void) {
 }
 
 static void videodec_log_call(int have_frame, double call_ms) {
-  static int enabled = -1;
-  static double window_start, sum_ms, max_ms;
-  static unsigned calls, pictures;
+  static _Thread_local int enabled = -1;
+  static _Thread_local double window_start, sum_ms, max_ms;
+  static _Thread_local unsigned calls, pictures;
   if (enabled < 0) {
     const char *e = getenv("PS4_VIDEODEC_LOG");
     enabled = e && *e && strcmp(e, "0") != 0;
@@ -100,9 +101,22 @@ typedef struct Ps4VideodecInstance {
 
 static Ps4VideodecInstance g_decoders[PS4_VIDEODEC_MAX_DECODERS];
 static pthread_mutex_t g_decoder_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_instance_mutex[PS4_VIDEODEC_MAX_DECODERS];
 static pthread_once_t g_ffmpeg_once = PTHREAD_ONCE_INIT;
 
-static void ffmpeg_initialize(void) { av_log_set_level(AV_LOG_ERROR); }
+static void ffmpeg_initialize(void) {
+  av_log_set_level(AV_LOG_ERROR);
+  for (size_t i = 0; i < PS4_VIDEODEC_MAX_DECODERS; ++i)
+    pthread_mutex_init(&g_instance_mutex[i], NULL);
+}
+
+static enum AVPixelFormat videodec_get_format(AVCodecContext *codec,
+                                             const enum AVPixelFormat *formats) {
+  for (const enum AVPixelFormat *p = formats; *p != AV_PIX_FMT_NONE; ++p)
+    if (*p == AV_PIX_FMT_VIDEOTOOLBOX)
+      return *p;
+  return avcodec_default_get_format(codec, formats);
+}
 
 static void shim_finish(GuestContext *ctx, int32_t result) {
   ctx->rax = (uint64_t)(int64_t)result;
@@ -140,6 +154,24 @@ static Ps4VideodecInstance *find_instance_locked(uint64_t handle) {
   if (!instance->codec || instance->generation != generation)
     return NULL;
   return instance;
+}
+
+// Slots never move and their mutexes outlive handles. Validate the generation only
+// after taking the slot lock, so reset/delete cannot race a decode or a reused slot.
+static Ps4VideodecInstance *lock_instance(uint64_t handle) {
+  const uint64_t slot = handle & PS4_VIDEODEC_HANDLE_SLOT_MASK;
+  if (slot == 0 || slot > PS4_VIDEODEC_MAX_DECODERS)
+    return NULL;
+  pthread_once(&g_ffmpeg_once, ffmpeg_initialize);
+  pthread_mutex_lock(&g_instance_mutex[slot - 1]);
+  Ps4VideodecInstance *instance = find_instance_locked(handle);
+  if (!instance)
+    pthread_mutex_unlock(&g_instance_mutex[slot - 1]);
+  return instance;
+}
+
+static void unlock_instance(Ps4VideodecInstance *instance) {
+  pthread_mutex_unlock(&g_instance_mutex[instance - g_decoders]);
 }
 
 static void destroy_instance_locked(Ps4VideodecInstance *instance) {
@@ -254,19 +286,17 @@ static int32_t convert_frame_to_nv12(Ps4VideodecInstance *instance,
     instance->output_capacity = (size_t)total_size;
   }
   uint8_t *pixels = instance->output_pixels;
+
   uint8_t *dst[4] = {pixels, pixels + y_size, NULL, NULL};
-  int dst_linesize[4] = {(int)pitch, (int)pitch, 0, 0};
   if (frame->format == AV_PIX_FMT_NV12) {
-    for (int y = 0; y < frame->height; ++y) {
+    // VideoToolbox already produces NV12. Copy its planes directly rather than
+    // creating a scaler and running a redundant pixel-format conversion.
+    for (int y = 0; y < frame->height; ++y)
       memcpy(dst[0] + (size_t)y * pitch,
-             frame->data[0] + (ptrdiff_t)y * frame->linesize[0],
-             (size_t)frame->width);
-    }
-    for (int y = 0; y < frame->height / 2; ++y) {
+             frame->data[0] + (ptrdiff_t)y * frame->linesize[0], frame->width);
+    for (int y = 0; y < frame->height / 2; ++y)
       memcpy(dst[1] + (size_t)y * pitch,
-             frame->data[1] + (ptrdiff_t)y * frame->linesize[1],
-             (size_t)frame->width);
-    }
+             frame->data[1] + (ptrdiff_t)y * frame->linesize[1], frame->width);
   } else {
     instance->scaler = sws_getCachedContext(
         instance->scaler, frame->width, frame->height,
@@ -275,6 +305,7 @@ static int32_t convert_frame_to_nv12(Ps4VideodecInstance *instance,
     if (!instance->scaler)
       return (int32_t)ORBIS_VIDEODEC_ERROR_API_FAIL;
 
+    int dst_linesize[4] = {(int)pitch, (int)pitch, 0, 0};
     const int rows = sws_scale(instance->scaler,
                                (const uint8_t *const *)frame->data,
                                frame->linesize, 0, frame->height, dst,
@@ -447,6 +478,18 @@ void shim_sceVideodecCreateDecoder(GuestContext *ctx) {
   if (threads_env) avctx->thread_count = atoi(threads_env) > 0 ? atoi(threads_env) : 1;
   avctx->thread_type = FF_THREAD_SLICE;
   avctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
+  // Apple Silicon's media engine avoids competing with guest/GPU threads.
+  // FFmpeg retries a software format when a stream cannot initialize VT.
+  const char *hwaccel = getenv("PS4_VIDEODEC_HWACCEL");
+#ifdef __APPLE__
+  const int try_hardware = !hwaccel || strcmp(hwaccel, "0") != 0;
+#else
+  const int try_hardware = hwaccel && strcmp(hwaccel, "1") == 0;
+#endif
+  if (try_hardware &&
+      av_hwdevice_ctx_create(&avctx->hw_device_ctx, AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
+                            NULL, NULL, 0) >= 0)
+    avctx->get_format = videodec_get_format;
   if (avcodec_open2(avctx, codec, NULL) < 0) {
     avcodec_free_context(&avctx);
     shim_finish(ctx, (int32_t)ORBIS_VIDEODEC_ERROR_API_FAIL);
@@ -457,10 +500,12 @@ void shim_sceVideodecCreateDecoder(GuestContext *ctx) {
   pthread_mutex_lock(&g_decoder_mutex);
   size_t slot = PS4_VIDEODEC_MAX_DECODERS;
   for (size_t i = 0; i < PS4_VIDEODEC_MAX_DECODERS; ++i) {
+    pthread_mutex_lock(&g_instance_mutex[i]);
     if (!g_decoders[i].codec) {
       slot = i;
       break;
     }
+    pthread_mutex_unlock(&g_instance_mutex[i]);
   }
   if (slot < PS4_VIDEODEC_MAX_DECODERS) {
     Ps4VideodecInstance *instance = &g_decoders[slot];
@@ -474,6 +519,7 @@ void shim_sceVideodecCreateDecoder(GuestContext *ctx) {
     instance->max_height = height;
     instance->logged_first_frame = 0;
     handle = make_handle(slot, instance->generation);
+    pthread_mutex_unlock(&g_instance_mutex[slot]);
   }
   pthread_mutex_unlock(&g_decoder_mutex);
   if (slot == PS4_VIDEODEC_MAX_DECODERS) {
@@ -485,11 +531,11 @@ void shim_sceVideodecCreateDecoder(GuestContext *ctx) {
   const Ps4VideodecCtrl control = {
       .this_size = sizeof(Ps4VideodecCtrl), .handle = handle, .version = 1};
   if (!recomp_guest_memory_write(ctx, ctx->rdx, &control, sizeof(control))) {
-    pthread_mutex_lock(&g_decoder_mutex);
-    Ps4VideodecInstance *instance = find_instance_locked(handle);
-    if (instance)
+    Ps4VideodecInstance *instance = lock_instance(control.handle);
+    if (instance) {
       destroy_instance_locked(instance);
-    pthread_mutex_unlock(&g_decoder_mutex);
+      unlock_instance(instance);
+    }
     shim_finish(ctx, (int32_t)ORBIS_VIDEODEC_ERROR_ARGUMENT_POINTER);
     return;
   }
@@ -513,11 +559,11 @@ void shim_sceVideodecReset(GuestContext *ctx) {
     return;
   }
 
-  pthread_mutex_lock(&g_decoder_mutex);
-  Ps4VideodecInstance *instance = find_instance_locked(control.handle);
-  if (instance)
+  Ps4VideodecInstance *instance = lock_instance(control.handle);
+  if (instance) {
     avcodec_flush_buffers(instance->codec);
-  pthread_mutex_unlock(&g_decoder_mutex);
+    unlock_instance(instance);
+  }
   shim_finish(ctx, instance ? 0 : (int32_t)ORBIS_VIDEODEC_ERROR_HANDLE);
 }
 
@@ -560,7 +606,6 @@ static int32_t decode_one(GuestContext *ctx, uint64_t control_addr,
       framebuffer.frame_buffer_size > PS4_VIDEODEC_MAX_FRAME_SIZE)
     return (int32_t)ORBIS_VIDEODEC_ERROR_FRAME_BUFFER_SIZE;
 
-  uint8_t *access_unit = NULL;
   if (!flush) {
     if (!input.access_unit)
       return (int32_t)ORBIS_VIDEODEC_ERROR_AU_POINTER;
@@ -568,14 +613,6 @@ static int32_t decode_one(GuestContext *ctx, uint64_t control_addr,
         input.access_unit_size > PS4_VIDEODEC_MAX_ACCESS_UNIT ||
         input.access_unit_size > INT_MAX)
       return (int32_t)ORBIS_VIDEODEC_ERROR_AU_SIZE;
-    access_unit = (uint8_t *)malloc((size_t)input.access_unit_size);
-    if (!access_unit)
-      return (int32_t)ORBIS_VIDEODEC_ERROR_API_FAIL;
-    if (!recomp_guest_memory_read(ctx, input.access_unit, access_unit,
-                                  (size_t)input.access_unit_size)) {
-      free(access_unit);
-      return (int32_t)ORBIS_VIDEODEC_ERROR_AU_POINTER;
-    }
   }
 
   uint8_t *pixels = NULL;
@@ -585,29 +622,30 @@ static int32_t decode_one(GuestContext *ctx, uint64_t control_addr,
   if (!frame || (!flush && !packet)) {
     av_frame_free(&frame);
     av_packet_free(&packet);
-    free(access_unit);
     return (int32_t)ORBIS_VIDEODEC_ERROR_API_FAIL;
   }
   if (!flush) {
     if (av_new_packet(packet, (int)input.access_unit_size) < 0) {
       av_frame_free(&frame);
       av_packet_free(&packet);
-      free(access_unit);
       return (int32_t)ORBIS_VIDEODEC_ERROR_API_FAIL;
     }
-    memcpy(packet->data, access_unit, (size_t)input.access_unit_size);
+    if (!recomp_guest_memory_read(ctx, input.access_unit, packet->data,
+                                 (size_t)input.access_unit_size)) {
+      av_frame_free(&frame);
+      av_packet_free(&packet);
+      return (int32_t)ORBIS_VIDEODEC_ERROR_AU_POINTER;
+    }
     packet->pts = (int64_t)input.pts;
     packet->dts = (int64_t)input.dts;
     packet->opaque = (void *)(uintptr_t)input.attached_data;
   }
-  free(access_unit);
 
   int32_t result = 0;
   uint64_t fallback_pts = flush ? 0 : input.pts;
   int have_frame = 0;
-  pthread_mutex_lock(&g_decoder_mutex);
   const double call_start_ms = videodec_now_ms();
-  Ps4VideodecInstance *instance = find_instance_locked(control.handle);
+  Ps4VideodecInstance *instance = lock_instance(control.handle);
   if (!instance) {
     result = (int32_t)ORBIS_VIDEODEC_ERROR_HANDLE;
   } else {
@@ -634,27 +672,35 @@ static int32_t decode_one(GuestContext *ctx, uint64_t control_addr,
     }
 
     if (result == 0 && have_frame) {
-      result = convert_frame_to_nv12(instance, frame, fallback_pts,
+      AVFrame *software_frame = NULL;
+      const int hardware = frame->format == AV_PIX_FMT_VIDEOTOOLBOX;
+      if (hardware) {
+        software_frame = av_frame_alloc();
+        if (!software_frame || av_hwframe_transfer_data(software_frame, frame, 0) < 0 ||
+            av_frame_copy_props(software_frame, frame) < 0)
+          result = (int32_t)ORBIS_VIDEODEC_ERROR_API_FAIL;
+      }
+      if (result == 0)
+        result = convert_frame_to_nv12(instance, software_frame ? software_frame : frame, fallback_pts,
                                      framebuffer.frame_buffer_size, &pixels,
                                      &pixels_size, &picture);
+      av_frame_free(&software_frame);
       if (result == 0 && !instance->logged_first_frame) {
         instance->logged_first_frame = 1;
         fprintf(stderr,
-                "[videodec] first H.264 frame %ux%u pitch=%u height=%u pts=%" PRIu64 "\n",
+                "[videodec] first H.264 frame %ux%u pitch=%u height=%u pts=%" PRIu64 " backend=%s\n",
                 picture.frame_width, picture.frame_height, picture.frame_pitch,
-                picture.frame_height, picture.pts);
+                picture.frame_height, picture.pts, hardware ? "videotoolbox" : "software");
       }
     }
     if (result == 0) {
-      // Keep the decoder lock until the reusable scratch buffer has been
-      // copied into guest memory; another decode on this handle must not
-      // overwrite it while the copy is in flight.
       result = write_picture(ctx, picture_addr, &framebuffer, &picture, pixels,
                              pixels_size);
     }
   }
   if (!flush) videodec_log_call(have_frame, videodec_now_ms() - call_start_ms);
-  pthread_mutex_unlock(&g_decoder_mutex);
+  if (instance)
+    unlock_instance(instance);
   av_frame_free(&frame);
   av_packet_free(&packet);
   return result;
@@ -692,11 +738,11 @@ void shim_sceVideodecDeleteDecoder(GuestContext *ctx) {
     return;
   }
 
-  pthread_mutex_lock(&g_decoder_mutex);
-  Ps4VideodecInstance *instance = find_instance_locked(control.handle);
-  if (instance)
+  Ps4VideodecInstance *instance = lock_instance(control.handle);
+  if (instance) {
     destroy_instance_locked(instance);
-  pthread_mutex_unlock(&g_decoder_mutex);
+    unlock_instance(instance);
+  }
   if (!instance) {
     shim_finish(ctx, (int32_t)ORBIS_VIDEODEC_ERROR_HANDLE);
     return;

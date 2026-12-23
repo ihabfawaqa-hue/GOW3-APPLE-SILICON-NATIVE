@@ -367,19 +367,28 @@ static void DumpRaw(const Instance& instance, Scheduler& scheduler, vk::CommandB
                              vk::BufferImageCopy{.imageSubresource = {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
                                                  .imageExtent = {w, h, 1}});
     const char* dir = std::getenv("GOW3_DUMP_DIR");
-    char path[512];
     char filename[256];
     std::snprintf(filename, sizeof(filename), "%s_%03d_%ux%u.raw", name, index, w, h);
-    std::snprintf(path, sizeof(path), "%s/%s", dir && *dir ? dir : "out/dump", filename);
-    std::fprintf(stderr, "[gow3gpu-frame] raw file=%s format=%s width=%u height=%u storage=%s\n",
-                 filename, vk::to_string(format).c_str(), w, h,
-                 vk::to_string(storage_format).c_str());
+    const auto path = std::filesystem::path{dir && *dir ? dir : "out/dump"} / filename;
     scheduler.DeferPriorityOperation([allocator = instance.GetAllocator(), buffer, allocation, info,
-                                      size = buffer_ci.size, file = std::string{path}] {
+                                      size = buffer_ci.size, path, format, storage_format, w, h] {
         vmaInvalidateAllocation(allocator, allocation, 0, VK_WHOLE_SIZE);
-        if (FILE* f = std::fopen(file.c_str(), "wb")) {
-            std::fwrite(info.pMappedData, 1, size, f);
-            std::fclose(f);
+        std::error_code error;
+        std::filesystem::create_directories(path.parent_path(), error);
+        bool written = false;
+        if (!error) {
+            if (FILE* f = std::fopen(path.string().c_str(), "wb")) {
+                const bool complete = std::fwrite(info.pMappedData, 1, size, f) == size;
+                const bool closed = std::fclose(f) == 0;
+                written = complete && closed;
+            }
+        }
+        if (written) {
+            std::fprintf(stderr, "[gow3gpu-frame] raw file=%s format=%s width=%u height=%u storage=%s\n",
+                         path.filename().string().c_str(), vk::to_string(format).c_str(), w, h,
+                         vk::to_string(storage_format).c_str());
+        } else {
+            std::fprintf(stderr, "[gow3gpu-frame] write failed: %s\n", path.string().c_str());
         }
         vmaDestroyBuffer(allocator, buffer, allocation);
     });
@@ -511,8 +520,14 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         fsr_settings.use_rcas &&
         Gow3Graphics::FsrPassRuns(fsr_settings.enable, true, int(image_size.width), int(image_size.height),
                                   int(frame->width), int(frame->height));
+    const bool fsr_ran = Gow3Graphics::FsrPassRuns(
+        fsr_settings.enable, fsr_settings.use_rcas, int(image_size.width),
+        int(image_size.height), int(frame->width), int(frame->height));
     image_view = fsr_pass.Render(cmdbuf, image_view, image_size, {frame->width, frame->height},
                                  fsr_settings, frame->is_hdr);
+    if (fsr_ran) {
+        image_size = {frame->width, frame->height};
+    }
 
     // Vulkan has no sRGB variant of the 10-bit format, so an A2R10G10B10Srgb buffer reaches
     // the post process pass still sRGB encoded and has to be decoded there instead.

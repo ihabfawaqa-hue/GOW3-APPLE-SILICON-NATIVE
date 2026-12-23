@@ -107,9 +107,6 @@ Liverpool::~Liverpool() {
 }
 
 void Liverpool::ProcessCommands() {
-    if (num_commands && rasterizer) {
-        rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands); // gow3: commands touch the caches
-    }
     // Process incoming commands with high priority
     while (num_commands) {
         Common::UniqueFunction<void> callback{};
@@ -118,6 +115,11 @@ void Liverpool::ProcessCommands() {
             callback = std::move(command_queue.front());
             command_queue.pop();
             --num_commands;
+        }
+        // A command can arrive after the loop's initial queue check. Drain after
+        // dequeueing each callback so flips/cache operations never race stage B.
+        if (rasterizer) {
+            rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommands);
         }
         callback();
     }

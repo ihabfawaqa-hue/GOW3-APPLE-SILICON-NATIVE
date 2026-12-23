@@ -325,10 +325,17 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
 
                 constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |
                                              vk::AccessFlagBits2::eShaderWrite |
+                                             vk::AccessFlagBits2::eColorAttachmentWrite |
+                                             vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
                                              vk::AccessFlagBits2::eMemoryWrite;
                 const bool is_write = static_cast<bool>(state.access_mask & write_flags);
-                if (state.layout != dst_layout || state.access_mask != dst_mask || is_write) {
-                    barriers.emplace_back(vk::ImageMemoryBarrier2{
+                if (state.layout == dst_layout && !is_write) {
+                    // Read-after-read access changes in the same layout need no dependency.
+                    state.access_mask |= dst_mask;
+                    state.pl_stage |= dst_stage;
+                    continue;
+                }
+                barriers.emplace_back(vk::ImageMemoryBarrier2{
                         .srcStageMask = state.pl_stage,
                         .srcAccessMask = state.access_mask,
                         .dstStageMask = dst_stage,
@@ -346,10 +353,9 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                             .layerCount = 1,
                         },
                     });
-                    state.layout = dst_layout;
-                    state.access_mask = dst_mask;
-                    state.pl_stage = dst_stage;
-                }
+                state.layout = dst_layout;
+                state.access_mask = dst_mask;
+                state.pl_stage = dst_stage;
             }
         }
 
@@ -359,9 +365,13 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
     } else { // Full resource transition
         constexpr auto write_flags = vk::AccessFlagBits2::eTransferWrite |
                                      vk::AccessFlagBits2::eShaderWrite |
+                                     vk::AccessFlagBits2::eColorAttachmentWrite |
+                                     vk::AccessFlagBits2::eDepthStencilAttachmentWrite |
                                      vk::AccessFlagBits2::eMemoryWrite;
         const bool is_write = static_cast<bool>(last_state.access_mask & write_flags);
-        if (last_state.layout == dst_layout && last_state.access_mask == dst_mask && !is_write) {
+        if (last_state.layout == dst_layout && !is_write) {
+            last_state.access_mask |= dst_mask;
+            last_state.pl_stage |= dst_stage;
             return;
         }
 

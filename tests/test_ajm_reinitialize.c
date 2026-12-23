@@ -3,9 +3,32 @@
 #undef NDEBUG
 #include "../runtime/modules/libSceAjm/ps4_ajm.c"
 #include <assert.h>
+#include <errno.h>
+#include <signal.h>
+
+static bool verify_destroy_lock;
 
 void *Atrac9GetHandle(void) { return malloc(1); }
-void Atrac9ReleaseHandle(void *handle) { free(handle); }
+void Atrac9ReleaseHandle(void *handle) {
+    if (verify_destroy_lock) {
+        int result = pthread_mutex_trylock(&g_ajm_lock);
+        if (result == 0) pthread_mutex_unlock(&g_ajm_lock);
+        assert(result == EBUSY); // slot reuse must be excluded until cleanup finishes
+    }
+    free(handle);
+}
+
+static void *finish_job_during_finalize(void *opaque) {
+    AjmContext *context = opaque;
+    pthread_mutex_lock(&context->queue_mutex);
+    while (!context->worker_stop)
+        pthread_cond_wait(&context->queue_cond, &context->queue_mutex);
+    pthread_mutex_unlock(&context->queue_mutex);
+    // A finishing real decode job takes this registry lock as well.
+    pthread_mutex_lock(&g_ajm_lock);
+    pthread_mutex_unlock(&g_ajm_lock);
+    return NULL;
+}
 int Atrac9InitDecoder(void *handle, unsigned char *config) {
     (void)handle;
     (void)config;
@@ -135,10 +158,22 @@ int main(void) {
     assert(zero.stream.output_written == 32);
     assert(zero.stream.total_decoded_samples == 8);
 
-    Atrac9ReleaseHandle(instance->at9_handle);
-    free(instance->pcm_buffer);
-    pthread_mutex_destroy(&instance->mutex);
+    verify_destroy_lock = true;
+    GuestContext destroy = {.rdi = 0, .rsi = instance_id};
+    shim_sceAjmInstanceDestroy(&destroy);
+    assert((int32_t)destroy.rax == 0 && !instance->in_use);
+    verify_destroy_lock = false;
     memset(instance, 0, sizeof(*instance));
+    AjmContext *context = &g_ajm_contexts[1];
+    context->in_use = true;
+    pthread_mutex_init(&context->queue_mutex, NULL);
+    pthread_cond_init(&context->queue_cond, NULL);
+    pthread_create(&context->worker_thread, NULL, finish_job_during_finalize, context);
+    alarm(5); // the old join-under-lock implementation deadlocks deterministically
+    assert(ajm_finalize_context(1) == 0);
+    alarm(0);
+    assert(!context->in_use && !context->closing);
     puts("AJM reinitialize test: ok");
+    puts("AJM destroy/reuse exclusion and finalize deadlock regression: ok");
     return 0;
 }

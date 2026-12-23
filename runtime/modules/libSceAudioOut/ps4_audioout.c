@@ -34,6 +34,7 @@
 #include <errno.h>
 #include <math.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,6 +73,7 @@ enum {
 typedef struct {
   int in_use;
   int32_t handle;
+  uint64_t generation;
   int32_t type;
   uint32_t length; // grain, frames per output call
   uint32_t freq;
@@ -105,8 +107,10 @@ typedef struct {
   uint64_t pace_clock_resets;
   uint64_t last_grain_hash; // diagnostic: a grain identical to the previous one
   uint64_t repeated_grains;
+  uint64_t last_repeat_ns;
   uint64_t outputs;
   uint64_t underruns;
+  uint64_t underrun_frames;
   // stats (guest input after volume, before mixing)
   double stat_sq;
   float stat_peak;
@@ -132,11 +136,23 @@ static double g_mix_sq = 0.0;
 static float g_mix_peak = 0.0f;
 static uint64_t g_mix_frames = 0;
 static uint64_t g_last_stat_us = 0;
+static uint64_t g_port_generation;
 
 // WAV dump
 static FILE *g_dump = NULL;
-static uint64_t g_dump_frames = 0;
+static _Atomic uint64_t g_dump_frames = 0;
 static uint64_t g_dump_frames_hdr = 0;
+#define DUMP_PACKET_FRAMES 1024
+#define DUMP_PACKET_COUNT 128
+typedef struct {
+  uint64_t first_frame;
+  uint32_t frames;
+  float samples[DUMP_PACKET_FRAMES * 2];
+} AudioDumpPacket;
+static AudioDumpPacket *g_dump_packets;
+static _Atomic uint64_t g_dump_head, g_dump_tail, g_dump_timeline, g_dump_dropped;
+static _Atomic bool g_dump_stop, g_audio_stopping;
+static pthread_t g_dump_thread;
 
 #ifdef __APPLE__
 static AudioComponentInstance g_unit = NULL;
@@ -219,6 +235,59 @@ static void wav_write_header(FILE *f, uint64_t frames) {
   fflush(f);
 }
 
+static void dump_write_zeros(uint64_t frames) {
+  static const float silence[DUMP_PACKET_FRAMES * 2];
+  while (frames) {
+    uint32_t n = frames > DUMP_PACKET_FRAMES ? DUMP_PACKET_FRAMES : (uint32_t)frames;
+    fwrite(silence, 8, n, g_dump);
+    g_dump_frames += n;
+    frames -= n;
+  }
+}
+
+static void *dump_writer_main(void *unused) {
+  (void)unused;
+  for (;;) {
+    uint64_t tail = atomic_load_explicit(&g_dump_tail, memory_order_relaxed);
+    if (tail == atomic_load_explicit(&g_dump_head, memory_order_acquire)) {
+      if (atomic_load_explicit(&g_dump_stop, memory_order_acquire)) break;
+      struct timespec pause = {.tv_nsec = 5000000};
+      nanosleep(&pause, NULL);
+      continue;
+    }
+    const AudioDumpPacket *packet = &g_dump_packets[tail % DUMP_PACKET_COUNT];
+    uint64_t written = atomic_load_explicit(&g_dump_frames, memory_order_relaxed);
+    if (packet->first_frame > written) dump_write_zeros(packet->first_frame - written);
+    fwrite(packet->samples, 8, packet->frames, g_dump);
+    g_dump_frames += packet->frames;
+    atomic_store_explicit(&g_dump_tail, tail + 1, memory_order_release);
+    if (g_dump_frames - g_dump_frames_hdr >= AUDIO_RATE) {
+      g_dump_frames_hdr = g_dump_frames;
+      wav_write_header(g_dump, g_dump_frames_hdr);
+    }
+  }
+  const uint64_t total = atomic_load_explicit(&g_dump_timeline, memory_order_acquire);
+  if (total > g_dump_frames) dump_write_zeros(total - g_dump_frames);
+  wav_write_header(g_dump, g_dump_frames);
+  return NULL;
+}
+
+static void dump_close(void) {
+  atomic_store_explicit(&g_audio_stopping, true, memory_order_release);
+#ifdef __APPLE__
+  if (g_unit) AudioOutputUnitStop(g_unit);
+#endif
+  // Wait for an in-flight producer and prevent the null device from starting another.
+  pthread_mutex_lock(&g_audio_lock);
+  atomic_store_explicit(&g_dump_stop, true, memory_order_release);
+  pthread_mutex_unlock(&g_audio_lock);
+  pthread_join(g_dump_thread, NULL);
+  fclose(g_dump);
+  g_dump = NULL;
+  free(g_dump_packets);
+  g_dump_packets = NULL;
+}
+
 static void dump_open(void) {
   const char *p = getenv("PS4_AUDIO_DUMP");
   if (!p || !*p) {
@@ -227,6 +296,16 @@ static void dump_open(void) {
   g_dump = fopen(p, "wb");
   if (g_dump) {
     wav_write_header(g_dump, 0);
+    g_dump_packets = calloc(DUMP_PACKET_COUNT, sizeof(*g_dump_packets));
+    if (!g_dump_packets || pthread_create(&g_dump_thread, NULL, dump_writer_main, NULL) != 0) {
+      free(g_dump_packets);
+      g_dump_packets = NULL;
+      fclose(g_dump);
+      g_dump = NULL;
+      fprintf(stderr, "[AudioOut] cannot start asynchronous WAV writer\n");
+      return;
+    }
+    atexit(dump_close);
     fprintf(stderr, "[AudioOut] dumping final mix to %s\n", p);
   }
 }
@@ -235,11 +314,23 @@ static void dump_write(const float *stereo, uint32_t frames) {
   if (!g_dump) {
     return;
   }
-  fwrite(stereo, 8, frames, g_dump);
-  g_dump_frames += frames;
-  if (g_dump_frames - g_dump_frames_hdr >= AUDIO_RATE) {
-    g_dump_frames_hdr = g_dump_frames;
-    wav_write_header(g_dump, g_dump_frames);
+  // One producer (CoreAudio or the null device), one writer. Never wait for disk.
+  while (frames) {
+    const uint32_t n = frames > DUMP_PACKET_FRAMES ? DUMP_PACKET_FRAMES : frames;
+    const uint64_t head = atomic_load_explicit(&g_dump_head, memory_order_relaxed);
+    const uint64_t first = atomic_fetch_add_explicit(&g_dump_timeline, n, memory_order_relaxed);
+    if (head - atomic_load_explicit(&g_dump_tail, memory_order_acquire) < DUMP_PACKET_COUNT) {
+      AudioDumpPacket *packet = &g_dump_packets[head % DUMP_PACKET_COUNT];
+      packet->first_frame = first;
+      packet->frames = n;
+      memcpy(packet->samples, stereo, (size_t)n * 8);
+      atomic_store_explicit(&g_dump_head, head + 1, memory_order_release);
+    } else {
+      // Preserve the recorded clock with silence when the writer catches up.
+      atomic_fetch_add_explicit(&g_dump_dropped, n, memory_order_relaxed);
+    }
+    frames -= n;
+    stereo += n * 2;
   }
 }
 
@@ -250,7 +341,8 @@ static void audio_stats_maybe_log(void) {
   if (!audio_log_enabled()) {
     return;
   }
-  uint64_t now = get_time_micros();
+  const uint64_t now_ns = get_time_nanos();
+  uint64_t now = now_ns / 1000ULL;
   if (g_last_stat_us == 0) {
     g_last_stat_us = now;
     return;
@@ -259,8 +351,25 @@ static void audio_stats_maybe_log(void) {
     return;
   }
   g_last_stat_us = now;
-  for (int i = 1; i < MAX_AUDIO_PORTS; i++) {
+  Ps4AudioPort snapshot[MAX_AUDIO_PORTS];
+  memcpy(snapshot, g_ports, sizeof(snapshot));
+  const bool host_running = g_host_running;
+  const uint64_t render_calls = g_render_calls, render_frames = g_render_frames;
+  const double mix_sq = g_mix_sq;
+  const float mix_peak = g_mix_peak;
+  const uint64_t mix_frames = g_mix_frames;
+  for (int i = 1; i < MAX_AUDIO_PORTS; ++i) {
     Ps4AudioPort *p = &g_ports[i];
+    p->pace_interval_samples = p->pace_interval_sum_ns = p->pace_max_interval_ns = 0;
+    p->pace_wait_samples = p->pace_wait_sum_ns = p->pace_clock_resets = 0;
+    memset(p->stat_ch_sq, 0, sizeof(p->stat_ch_sq));
+    p->stat_sq = 0; p->stat_peak = 0; p->stat_frames = p->stat_nonzero_bufs = 0;
+  }
+  g_mix_sq = 0; g_mix_peak = 0; g_mix_frames = 0;
+  // Diagnostic output can block on a pipe/terminal; the device must still consume PCM.
+  pthread_mutex_unlock(&g_audio_lock);
+  for (int i = 1; i < MAX_AUDIO_PORTS; i++) {
+    Ps4AudioPort *p = &snapshot[i];
     if (!p->in_use) {
       continue;
     }
@@ -268,16 +377,20 @@ static void audio_stats_maybe_log(void) {
     fprintf(stderr,
             "[AudioOut] port %d type=%d fmt=%u ch=%u len=%u: outputs=%llu nonzero_bufs=%llu "
             "in_rms=%.5f in_peak=%.5f vol=[%.2f %.2f %.2f %.2f %.2f %.2f %.2f %.2f] fill=%u/%u "
-            "underruns=%llu\n",
+            "underruns=%llu underrun_frames=%llu repeated_grains=%llu "
+            "last_repeat_ns=%llu t_ns=%llu\n",
             i, p->type, p->format, p->channels, p->length, (unsigned long long)p->outputs,
             (unsigned long long)p->stat_nonzero_bufs, rms, p->stat_peak, p->vol[0], p->vol[1],
             p->vol[2], p->vol[3], p->vol[4], p->vol[5], p->vol[6], p->vol[7], p->ring_fill,
-            p->ring_cap, (unsigned long long)p->underruns);
+            p->ring_cap, (unsigned long long)p->underruns,
+            (unsigned long long)p->underrun_frames,
+            (unsigned long long)p->repeated_grains,
+            (unsigned long long)p->last_repeat_ns, (unsigned long long)now_ns);
     if (p->pace_interval_samples) {
       fprintf(stderr,
               "[AudioOut] pacing port %d: intervals=%llu avg_ms=%.3f max_ms=%.3f "
               "planned_wait_avg_ms=%.3f queue_min=%u adjust_us=%.1f resets=%llu "
-              "repeated_grains=%llu mode=%s\n",
+              "repeated_grains=%llu mode=%s t_ns=%llu\n",
               i, (unsigned long long)p->pace_interval_samples,
               (double)p->pace_interval_sum_ns / (double)p->pace_interval_samples / 1e6,
               (double)p->pace_max_interval_ns / 1e6,
@@ -287,7 +400,8 @@ static void audio_stats_maybe_log(void) {
               p->pace_last_window_min_fill,
               (double)p->pace_adjust_ns / 1000.0,
               (unsigned long long)p->pace_clock_resets,
-              (unsigned long long)p->repeated_grains, audio_deadline_pacing() ? "deadline" : "device");
+              (unsigned long long)p->repeated_grains, audio_deadline_pacing() ? "deadline" : "device",
+              (unsigned long long)now_ns);
       p->pace_interval_samples = 0;
       p->pace_interval_sum_ns = 0;
       p->pace_max_interval_ns = 0;
@@ -310,16 +424,14 @@ static void audio_stats_maybe_log(void) {
     p->stat_frames = 0;
     p->stat_nonzero_bufs = 0;
   }
-  double mrms = g_mix_frames ? sqrt(g_mix_sq / (double)(g_mix_frames * 2)) : 0.0;
+  double mrms = mix_frames ? sqrt(mix_sq / (double)(mix_frames * 2)) : 0.0;
   fprintf(stderr,
           "[AudioOut] host: running=%d render_calls=%llu render_frames=%llu mix_rms=%.5f "
-          "mix_peak=%.5f dump_frames=%llu\n",
-          g_host_running ? 1 : 0, (unsigned long long)g_render_calls,
-          (unsigned long long)g_render_frames, mrms, g_mix_peak,
-          (unsigned long long)g_dump_frames);
-  g_mix_sq = 0.0;
-  g_mix_peak = 0.0f;
-  g_mix_frames = 0;
+          "mix_peak=%.5f dump_frames=%llu dump_dropped_frames=%llu\n",
+          host_running ? 1 : 0, (unsigned long long)render_calls,
+          (unsigned long long)render_frames, mrms, mix_peak,
+          (unsigned long long)g_dump_frames, (unsigned long long)g_dump_dropped);
+  pthread_mutex_lock(&g_audio_lock);
 }
 
 // ---------------------------------------------------------------- mixing
@@ -336,6 +448,7 @@ static void audio_mix(float *out, uint32_t frames) {
     uint32_t n = p->ring_fill < frames ? p->ring_fill : frames;
     if (n < frames && p->outputs > 0) {
       p->underruns++;
+      p->underrun_frames += frames - n;
     }
     uint32_t r = p->ring_read;
     for (uint32_t f = 0; f < n; f++) {
@@ -392,6 +505,10 @@ static void *audio_null_device_main(void *arg) {
   uint64_t frames = 0;
   for (;;) {
     pthread_mutex_lock(&g_audio_lock);
+    if (atomic_load_explicit(&g_audio_stopping, memory_order_acquire)) {
+      pthread_mutex_unlock(&g_audio_lock);
+      return NULL;
+    }
     audio_mix(buf, NULL_DEVICE_FRAMES);
     g_render_calls++;
     g_render_frames += NULL_DEVICE_FRAMES;
@@ -624,6 +741,14 @@ static uint64_t audio_port_prepare_deadline(Ps4AudioPort *p, bool host) {
     }
   }
 
+  // Device pacing has already waited for ring room. A synthetic deadline in
+  // this mode only drifts into the future and reports a wait we never perform.
+  if (host && !audio_deadline_pacing()) {
+    p->next_sync_time_ns = 0;
+    p->pace_adjust_ns = 0;
+    return now_ns;
+  }
+
   const bool clock_reset = p->next_sync_time_ns == 0 ||
                            now_ns > p->next_sync_time_ns + period_ns * 8;
   uint64_t deadline_ns = p->next_sync_time_ns;
@@ -664,7 +789,9 @@ static void audio_port_sleep_until(uint64_t deadline_ns) {
 // Wait until the port ring has room for one more grain. Lock held on
 // entry/exit. Returns false if the port was closed meanwhile.
 static bool audio_port_wait_room(Ps4AudioPort *p, int32_t handle) {
-  while (p->in_use && p->handle == handle && p->ring_fill + p->length > p->ring_limit) {
+  const uint64_t generation = p->generation;
+  while (p->in_use && p->handle == handle && p->generation == generation &&
+         p->ring_fill + p->length > p->ring_limit) {
     if (!g_host_running) {
       break;
     }
@@ -682,7 +809,7 @@ static bool audio_port_wait_room(Ps4AudioPort *p, int32_t handle) {
     timespec_after_us(&ts, 20000);
     pthread_cond_timedwait(&g_audio_cond, &g_audio_lock, &ts);
   }
-  return p->in_use && p->handle == handle;
+  return p->in_use && p->handle == handle && p->generation == generation;
 }
 
 // Lock held. Converts and queues one grain (host memory) into the port ring.
@@ -703,7 +830,10 @@ static void audio_port_push(Ps4AudioPort *p, const void *pcm) {
       h = (h ^ bytes[i]) * 1099511628211ULL;
       audible |= bytes[i] != 0;
     }
-    if (audible && h == p->last_grain_hash) p->repeated_grains++;
+    if (audible && h == p->last_grain_hash) {
+      p->repeated_grains++;
+      p->last_repeat_ns = get_time_nanos();
+    }
     p->last_grain_hash = h;
   }
   if (!g_host_running) {
@@ -764,6 +894,7 @@ int32_t ps4_audioout_port_open(int32_t user, int32_t type, int32_t index, uint32
 
   Ps4AudioPort *port = &g_ports[slot];
   memset(port, 0, sizeof(*port));
+  port->generation = ++g_port_generation;
   port->in_use = 1;
   port->handle = slot;
   port->type = type;
@@ -876,6 +1007,7 @@ void shim_sceAudioOutOutputs(GuestContext *ctx) {
   }
   pthread_mutex_lock(&g_audio_lock);
   uint32_t len = 0;
+  uint64_t generations[MAX_AUDIO_PORTS];
   for (uint32_t i = 0; i < num; i++) {
     int32_t handle = *(int32_t *)(ctx->mem_base + param_addr + i * 16ULL);
     Ps4AudioPort *port = audio_port_get(handle);
@@ -885,11 +1017,23 @@ void shim_sceAudioOutOutputs(GuestContext *ctx) {
       SHIM_RETURN();
     }
     if (i == 0) len = port->length;
+    generations[i] = port->generation;
   }
   for (uint32_t i = 0; i < num; i++) {
     int32_t handle = *(int32_t *)(ctx->mem_base + param_addr + i * 16ULL);
     Ps4AudioPort *port = audio_port_get(handle);
-    if (!port || !audio_port_wait_room(port, handle)) {
+    if (!port || port->generation != generations[i] || !audio_port_wait_room(port, handle)) {
+      pthread_mutex_unlock(&g_audio_lock);
+      RET_ERR(ctx, ORBIS_AUDIO_OUT_ERROR_NOT_OPENED);
+      SHIM_RETURN();
+    }
+  }
+  // Waiting for a later port releases the lock. Revalidate the entire batch
+  // before writing any PCM, including ports that were writable on entry.
+  for (uint32_t i = 0; i < num; i++) {
+    int32_t handle = *(int32_t *)(ctx->mem_base + param_addr + i * 16ULL);
+    Ps4AudioPort *port = audio_port_get(handle);
+    if (!port || port->generation != generations[i]) {
       pthread_mutex_unlock(&g_audio_lock);
       RET_ERR(ctx, ORBIS_AUDIO_OUT_ERROR_NOT_OPENED);
       SHIM_RETURN();

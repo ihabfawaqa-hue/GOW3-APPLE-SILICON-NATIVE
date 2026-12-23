@@ -378,10 +378,14 @@ void SceneTargets::CreateResampleResources() {
     if (multisample_scaling) {
         color_ms_frag = vk::UniqueShaderModule(CompileSPV(COLOR_MS_RESAMPLE_FRAG, device), device);
         depth_ms_frag = vk::UniqueShaderModule(CompileSPV(DEPTH_MS_RESAMPLE_FRAG, device), device);
-        if (depth_stencil_frag) depth_stencil_ms_frag = vk::UniqueShaderModule(
-            CompileSPV(DEPTH_STENCIL_MS_RESAMPLE_FRAG, device), device);
-        else stencil_ms_bits_frag = vk::UniqueShaderModule(
-            CompileSPV(DEPTH_STENCIL_MS_BITS_FRAG, device), device);
+        const bool kosmickrisp = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp;
+        if (depth_stencil_frag && !kosmickrisp) {
+            depth_stencil_ms_frag = vk::UniqueShaderModule(
+                CompileSPV(DEPTH_STENCIL_MS_RESAMPLE_FRAG, device), device);
+        } else {
+            stencil_ms_bits_frag = vk::UniqueShaderModule(
+                CompileSPV(DEPTH_STENCIL_MS_BITS_FRAG, device), device);
+        }
     }
     const std::array bindings{
         vk::DescriptorSetLayoutBinding{0, vk::DescriptorType::eSampledImage, 1,
@@ -401,8 +405,10 @@ void SceneTargets::CreateResampleResources() {
     }));
 }
 vk::Pipeline SceneTargets::ResamplePipeline(vk::Format format, bool stencil, vk::SampleCountFlagBits samples) {
-    const bool stencil_bits = stencil && !depth_stencil_frag;
     const bool ms = samples != vk::SampleCountFlagBits::e1;
+    const bool kosmickrisp = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp;
+    const bool stencil_bits = stencil &&
+        (ms ? (!depth_stencil_ms_frag || kosmickrisp) : !depth_stencil_frag);
     const bool depth = format == vk::Format::eD32SfloatS8Uint || format == vk::Format::eD32Sfloat ||
         format == vk::Format::eD24UnormS8Uint || format == vk::Format::eD16Unorm;
     const std::tuple key{format, stencil, samples};

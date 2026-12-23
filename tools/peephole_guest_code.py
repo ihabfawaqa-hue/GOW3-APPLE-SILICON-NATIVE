@@ -55,10 +55,11 @@ TSO_SLOW = {
     ("store", "dmb ish"): re.compile(r"^(str|strh) +[wx](\d+|zr), \[x28, (x1[67])\]$"),
 }
 TSO_FAST = re.compile(r"^(ldapr|ldaprh|stlr|stlrh) [wx](\d+|zr), \[(x[67])\]$")
-# fn_0x1a5d10 is God of War III's job wait: `loop: cmp dword [rdi], 0 / jne loop`, about 16% of
-# the main thread in gameplay. Spinning keeps a core at full power, which a fanless Mac pays for
-# in clock speed. This waits the ARM way: an exclusive load (acquire, as the original's ldapr, and
-# arming the monitor) and wfe, which sleeps the core until another core writes the flag's line.
+ADDRESS_ADD_SUB = re.compile(
+    r"^(?:add|sub) (x\d+), (?:x\d+|sp|xzr), #(0x[0-9a-fA-F]+|\d+)(?:, lsl #(\d+))?$")
+# fn_0x1a5d10 is God of War III's job wait: `loop: cmp dword [rdi], 0 / jne loop`. A short
+# exclusive-load/WFE spin keeps quick job completions cheap, then the native helper yields the
+# P-core so a worker can run. The 8-byte stack slot at [sp, #8] holds the bounded spin counter.
 # A flag that is not 4-byte aligned (ldaxr would fault) keeps the original loop. Exit state as
 # the original: w17 = 0, x7 = the flag's host address (aligned case), flags of `cmp w17, #0`.
 NATIVE_BODIES = {
@@ -67,10 +68,19 @@ NATIVE_BODIES = {
     tst x24, #3
     b.ne L_gow3_wait_plain
     add x7, x28, x24
+    mov w17, #64
+    str w17, [sp, #8]
 L_gow3_wait_load:
     ldaxr w17, [x7]
     cbz w17, L_gow3_wait_done
     wfe
+    ldr w17, [sp, #8]
+    subs w17, w17, #1
+    str w17, [sp, #8]
+    b.ne L_gow3_wait_load
+    bl _recomp_guest_spin_yield
+    mov w17, #64
+    str w17, [sp, #8]
     b L_gow3_wait_load
 L_gow3_wait_plain:
     mov x16, x24
@@ -131,10 +141,10 @@ def tso_block(lines, i):
     t = [line.strip() for line in lines[i:i + 11]]
     if len(t) < 10:
         return None
-    m = re.fullmatch(r"add (x[67]), (x1[67]), #\d+", t[0])
+    m = re.fullmatch(r"add (x[67]), (x1[67]), #(\d+)", t[0])
     if not m:
         return None
-    scratch, address = m.groups()
+    scratch, address = m.groups()[:2]
     ok = re.fullmatch(rf"tbz {scratch}, #4, (L_tso_ok_\d+)", t[2])
     if t[1] != f"eor {scratch}, {scratch}, {address}" or not ok:
         return None
@@ -153,6 +163,22 @@ def tso_block(lines, i):
     end = 9 if t[9] == f"{done}:" else 10
     if end == 10 and not (re.fullmatch(r"sxt[hw] x\d+, w\d+", t[9]) and t[10] == f"{done}:"):
         return None
+    # Keep the inline 16-byte boundary check for an 8-byte access whose address was just
+    # adjusted by an unaligned immediate. Comments and guest-PC annotations may intervene.
+    atomic = TSO_FAST.match(t[8])
+    if m.group(3) == "7" and atomic and atomic.group(1) in ("ldapr", "stlr"):
+        previous = i - 1
+        while previous >= 0:
+            prior = lines[previous].strip()
+            if not prior or prior.startswith("//") or prior.endswith(":"):
+                previous -= 1
+                continue
+            update = ADDRESS_ADD_SUB.fullmatch(prior)
+            if update and update.group(1) == address:
+                immediate = int(update.group(2), 0) << int(update.group(3) or 0)
+                if immediate % 8:
+                    return None
+            break
     return end + 1, [lines[i + 7], label.replace("L_tso_ok_", "Ltso_site_") + ":\n"] + lines[i + 8:i + end]
 
 

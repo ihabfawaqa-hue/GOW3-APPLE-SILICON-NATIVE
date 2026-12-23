@@ -183,6 +183,7 @@ typedef struct {
     bool in_use;
     uint32_t id;
     bool registered_codecs[AJM_CODEC_MAX + 1];
+    bool closing;
 
     pthread_t worker_thread;
     pthread_mutex_t queue_mutex;
@@ -964,28 +965,44 @@ void shim_sceAjmInitialize(GuestContext *ctx) {
     SHIM_RETURN();
 }
 
-void shim_sceAjmFinalize(GuestContext *ctx) {
-    uint32_t context_id = (uint32_t)ctx->rdi;
+static int32_t ajm_finalize_context(uint32_t context_id) {
     pthread_mutex_lock(&g_ajm_lock);
-    if (context_id >= MAX_AJM_CONTEXTS || !g_ajm_contexts[context_id].in_use) {
+    if (context_id >= MAX_AJM_CONTEXTS || !g_ajm_contexts[context_id].in_use ||
+        g_ajm_contexts[context_id].closing) {
         pthread_mutex_unlock(&g_ajm_lock);
-        ctx->rax = ORBIS_AJM_ERROR_INVALID_CONTEXT;
-        SHIM_RETURN();
+        return ORBIS_AJM_ERROR_INVALID_CONTEXT;
     }
 
     AjmContext *ajm_ctx = &g_ajm_contexts[context_id];
+    ajm_ctx->closing = true; // retain the slot until the worker is joined
     pthread_mutex_lock(&ajm_ctx->queue_mutex);
     ajm_ctx->worker_stop = true;
     pthread_cond_broadcast(&ajm_ctx->queue_cond);
     pthread_mutex_unlock(&ajm_ctx->queue_mutex);
 
+    // An active job acquires g_ajm_lock. Joining with it held deadlocks.
+    pthread_mutex_unlock(&g_ajm_lock);
     pthread_join(ajm_ctx->worker_thread, NULL);
+    pthread_mutex_lock(&g_ajm_lock);
+    for (AjmBatch *batch = ajm_ctx->queue_head; batch; batch = batch->next) {
+        pthread_mutex_lock(&batch->mutex);
+        batch->canceled = true;
+        batch->finished = true;
+        pthread_cond_broadcast(&batch->cond);
+        pthread_mutex_unlock(&batch->mutex);
+    }
+    ajm_ctx->queue_head = ajm_ctx->queue_tail = NULL;
     pthread_mutex_destroy(&ajm_ctx->queue_mutex);
     pthread_cond_destroy(&ajm_ctx->queue_cond);
     ajm_ctx->in_use = false;
+    ajm_ctx->closing = false;
 
     pthread_mutex_unlock(&g_ajm_lock);
-    ctx->rax = 0;
+    return 0;
+}
+
+void shim_sceAjmFinalize(GuestContext *ctx) {
+    ctx->rax = (uint64_t)(int64_t)ajm_finalize_context((uint32_t)ctx->rdi);
     SHIM_RETURN();
 }
 
@@ -1000,7 +1017,7 @@ void shim_sceAjmModuleRegister(GuestContext *ctx) {
     }
 
     pthread_mutex_lock(&g_ajm_lock);
-    if (context_id >= MAX_AJM_CONTEXTS || !g_ajm_contexts[context_id].in_use) {
+    if (context_id >= MAX_AJM_CONTEXTS || !g_ajm_contexts[context_id].in_use || g_ajm_contexts[context_id].closing) {
         pthread_mutex_unlock(&g_ajm_lock);
         ctx->rax = ORBIS_AJM_ERROR_INVALID_CONTEXT;
         SHIM_RETURN();
@@ -1030,7 +1047,7 @@ void shim_sceAjmModuleUnregister(GuestContext *ctx) {
     }
 
     pthread_mutex_lock(&g_ajm_lock);
-    if (context_id >= MAX_AJM_CONTEXTS || !g_ajm_contexts[context_id].in_use) {
+    if (context_id >= MAX_AJM_CONTEXTS || !g_ajm_contexts[context_id].in_use || g_ajm_contexts[context_id].closing) {
         pthread_mutex_unlock(&g_ajm_lock);
         ctx->rax = ORBIS_AJM_ERROR_INVALID_CONTEXT;
         SHIM_RETURN();
@@ -1061,7 +1078,7 @@ void shim_sceAjmInstanceCreate(GuestContext *ctx) {
     }
 
     pthread_mutex_lock(&g_ajm_lock);
-    if (context_id >= MAX_AJM_CONTEXTS || !g_ajm_contexts[context_id].in_use) {
+    if (context_id >= MAX_AJM_CONTEXTS || !g_ajm_contexts[context_id].in_use || g_ajm_contexts[context_id].closing) {
         pthread_mutex_unlock(&g_ajm_lock);
         ctx->rax = ORBIS_AJM_ERROR_INVALID_CONTEXT;
         SHIM_RETURN();
@@ -1127,7 +1144,6 @@ void shim_sceAjmInstanceDestroy(GuestContext *ctx) {
     }
     inst->in_use = false;
     pthread_mutex_lock(&inst->mutex);
-    pthread_mutex_unlock(&g_ajm_lock);
 
     if (inst->at9_handle) {
         Atrac9ReleaseHandle(inst->at9_handle);
@@ -1139,6 +1155,8 @@ void shim_sceAjmInstanceDestroy(GuestContext *ctx) {
     }
     pthread_mutex_unlock(&inst->mutex);
     pthread_mutex_destroy(&inst->mutex);
+    // InstanceCreate must not reuse/memset the slot during the cleanup above.
+    pthread_mutex_unlock(&g_ajm_lock);
 
     ctx->rax = 0;
     SHIM_RETURN();
@@ -1413,7 +1431,7 @@ void shim_sceAjmBatchStartBuffer(GuestContext *ctx) {
     }
 
     pthread_mutex_lock(&g_ajm_lock);
-    if (context_id >= MAX_AJM_CONTEXTS || !g_ajm_contexts[context_id].in_use) {
+    if (context_id >= MAX_AJM_CONTEXTS || !g_ajm_contexts[context_id].in_use || g_ajm_contexts[context_id].closing) {
         pthread_mutex_unlock(&g_ajm_lock);
         ctx->rax = ORBIS_AJM_ERROR_INVALID_CONTEXT;
         SHIM_RETURN();
@@ -1643,20 +1661,11 @@ void shim_sceAjmStrError(GuestContext *ctx) {
 }
 
 void ps4_ajm_destroy(void) {
-    pthread_mutex_lock(&g_ajm_lock);
+    // Finalize outside the registry lock: workers may still be completing jobs.
     for (int i = 1; i < MAX_AJM_CONTEXTS; i++) {
-        if (g_ajm_contexts[i].in_use) {
-            AjmContext *ajm_ctx = &g_ajm_contexts[i];
-            pthread_mutex_lock(&ajm_ctx->queue_mutex);
-            ajm_ctx->worker_stop = true;
-            pthread_cond_broadcast(&ajm_ctx->queue_cond);
-            pthread_mutex_unlock(&ajm_ctx->queue_mutex);
-            pthread_join(ajm_ctx->worker_thread, NULL);
-            pthread_mutex_destroy(&ajm_ctx->queue_mutex);
-            pthread_cond_destroy(&ajm_ctx->queue_cond);
-            ajm_ctx->in_use = false;
-        }
+        ajm_finalize_context((uint32_t)i);
     }
+    pthread_mutex_lock(&g_ajm_lock);
     for (int i = 1; i < MAX_AJM_INSTANCES; i++) {
         if (g_ajm_instances[i].in_use) {
             if (g_ajm_instances[i].at9_handle) {
@@ -1668,6 +1677,7 @@ void ps4_ajm_destroy(void) {
                 g_ajm_instances[i].pcm_buffer = NULL;
             }
             g_ajm_instances[i].in_use = false;
+            pthread_mutex_destroy(&g_ajm_instances[i].mutex);
         }
     }
     for (int i = 1; i < MAX_AJM_BATCHES; i++) {

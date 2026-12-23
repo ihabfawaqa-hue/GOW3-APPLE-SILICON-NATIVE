@@ -51,6 +51,7 @@ DEFAULT_ASSETS = _default_assets()
 SOURCE_FILES = [
     "build.ninja", "main.c", "Launch_GOW3.command", "fix_and_resume.sh",
     "runtime/core/recomp_runtime.c",
+    "runtime/modules/libSceAudioOut/ps4_audioout.c",
     "runtime/modules/libSceAjm/ps4_ajm.c",
     "tools/gow3_lab.py", "tools/gow3_gpu_replay.py", "tools/gow3_shader_tool.py",
     "tools/generate_build_ninja.py", "tools/patch_build_ninja.py", "build_and_run.sh",

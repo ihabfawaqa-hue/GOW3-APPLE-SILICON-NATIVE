@@ -745,23 +745,38 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
     const u64 alignment = std::max<u64>(instance.StorageMinAlignment(),
                                         instance.UniformMinAlignment());
     static const bool ring_stats = std::getenv("GOW3_SPEC_STATS") != nullptr;
+    static const bool ring_dedup = [] {
+        const char* value = std::getenv("GOW3_RING_DEDUP");
+        return !value || value[0] != '0';
+    }();
+    struct Seen {
+        u64 address = 0;
+        u64 size = 0;
+        u64 epoch = 0;
+        u64 offset = 0;
+    };
+    static thread_local std::array<Seen, 1024> seen{};
     const auto ring_start = ring_stats ? std::chrono::steady_clock::now()
                                        : std::chrono::steady_clock::time_point{};
     if (ring_stats) {
         g_gow3_ring_calls.fetch_add(1, std::memory_order_relaxed);
     }
     const auto copy = [&](u32 index, const void* source, VAddr address, u64 size) {
-        if (ring_stats) {
-            struct Seen {
-                u64 address, size, epoch;
-            };
-            static thread_local std::array<Seen, 1024> seen{};
-            const u64 epoch = Gow3Stats::submission_epoch.load(std::memory_order_relaxed);
-            auto& entry = seen[((address >> 4) ^ (size * 0x9E3779B1ull)) % seen.size()];
-            if (!source && entry.address == address && entry.size == size && entry.epoch == epoch) {
-                g_gow3_ring_dups.fetch_add(1, std::memory_order_relaxed);
+        const u64 epoch = Gow3Stats::submission_epoch.load(std::memory_order_relaxed);
+        Seen* entry = nullptr;
+        if (ring_dedup && !source) {
+            auto& candidate = seen[((address >> 4) ^ (size * 0x9E3779B1ull)) % seen.size()];
+            if (candidate.address == address && candidate.size == size &&
+                candidate.epoch == epoch) {
+                if (ring_stats) {
+                    g_gow3_ring_dups.fetch_add(1, std::memory_order_relaxed);
+                }
+                out.push_back({index, static_cast<u32>(size), candidate.offset, address});
+                return;
             }
-            entry = {address, size, epoch};
+            entry = &candidate;
+        }
+        if (ring_stats) {
             g_gow3_ring_copies.fetch_add(1, std::memory_order_relaxed);
             g_gow3_ring_bytes.fetch_add(size, std::memory_order_relaxed);
         }
@@ -776,6 +791,9 @@ void Rasterizer::CollectRingBindings(const Shader::Info& stage, const PreparedDr
             memory->CopySparseMemory(address, dst, size);
         }
         constant_ring->Flush(*offset, size);
+        if (entry) {
+            *entry = {address, size, epoch, *offset};
+        }
         out.push_back({index, static_cast<u32>(size), *offset, address});
     };
     for (u32 index = 0; index < stage.buffers.size(); ++index) {

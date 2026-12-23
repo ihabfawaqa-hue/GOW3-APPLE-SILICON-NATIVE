@@ -18,8 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="gow3-videodec-") as temp_name:
         temp = Path(temp_name)
-        bitstream = temp / "red-64x48.h264"
-        reordered_stream = temp / "reordered-64x48.ts"
+        bitstream = temp / "red-128x96.h264"
+        reordered_stream = temp / "reordered-128x96.ts"
         packet_bundle = temp / "reordered-packets.bin"
         executable = temp / "videodec-test"
         subprocess.run(
@@ -31,7 +31,7 @@ def main() -> int:
                 "-f",
                 "lavfi",
                 "-i",
-                "color=c=red:s=64x48:r=1",
+                "color=c=red:s=128x96:r=1",
                 "-frames:v",
                 "1",
                 "-c:v",
@@ -57,7 +57,7 @@ def main() -> int:
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=64x48:rate=12:duration=1",
+                "testsrc2=size=128x96:rate=12:duration=1",
                 "-frames:v",
                 "12",
                 "-c:v",
@@ -126,6 +126,9 @@ def main() -> int:
                 text=True,
             )
         )
+        ffmpeg_libdir = subprocess.check_output(
+            ["pkg-config", "--variable=libdir", "libavcodec"], text=True
+        ).strip()
         subprocess.run(
             [
                 "clang",
@@ -135,7 +138,7 @@ def main() -> int:
                 "tests/test_videodec_resource_info.c",
                 "runtime/modules/libSceVideodec/ps4_videodec.c",
                 *pkg_flags,
-                "-Wl,-rpath,/opt/homebrew/opt/ffmpeg/lib",
+                f"-Wl,-rpath,{ffmpeg_libdir}",
                 "-lpthread",
                 "-o",
                 str(executable),

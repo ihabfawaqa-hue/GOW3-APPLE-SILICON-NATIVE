@@ -132,8 +132,8 @@ static void test_h264_decode(const char *bitstream_path) {
   Ps4VideodecConfigInfo config = {
       .this_size = sizeof(config),
       .codec_type = 0,
-      .max_frame_width = 64,
-      .max_frame_height = 48,
+      .max_frame_width = 128,
+      .max_frame_height = 96,
       .max_dpb_frame_count = 2,
   };
   Ps4VideodecResourceInfo resources = {
@@ -192,9 +192,9 @@ static void test_h264_decode(const char *bitstream_path) {
   memcpy(&picture, guest_memory + picture_addr, sizeof(picture));
   assert(picture.this_size == sizeof(picture));
   assert(picture.is_valid == 1);
-  assert(picture.frame_width == 64);
-  assert(picture.frame_pitch == 64);
-  assert(picture.frame_height == 48);
+  assert(picture.frame_width == 128);
+  assert(picture.frame_pitch == 128);
+  assert(picture.frame_height == 96);
   assert(picture.attached_data == 0x1234);
   const size_t luma_size = picture.frame_pitch * picture.frame_height;
   const size_t sample = (size_t)24 * picture.frame_pitch + 32;
@@ -250,8 +250,8 @@ static void test_h264_reordered_packets(const char *packet_bundle_path) {
   Ps4VideodecConfigInfo config = {
       .this_size = sizeof(config),
       .codec_type = 0,
-      .max_frame_width = 64,
-      .max_frame_height = 48,
+      .max_frame_width = 128,
+      .max_frame_height = 96,
       .max_dpb_frame_count = 16,
   };
   Ps4VideodecResourceInfo resources = {.this_size = sizeof(resources)};

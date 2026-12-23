@@ -116,7 +116,7 @@ struct Buffer {
     }
 
     /// Makes host writes in provided range visible to the device.
-    void Flush(u64 offset, u64 size);
+    void Flush(u64 offset, u64 size) const;
 
     /// Makes device writes in provided range visible to the host.
     void Invalidate(u64 offset, u64 size);

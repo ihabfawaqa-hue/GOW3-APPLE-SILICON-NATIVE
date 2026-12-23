@@ -135,15 +135,19 @@ def parse_audioout_log(text: str) -> dict[str, object]:
         r"\[AudioOut\] port (\d+) type=(-?\d+) fmt=(\d+) ch=(\d+) len=(\d+): "
         r"outputs=(\d+) nonzero_bufs=(\d+) in_rms=([\d.eE+-]+) in_peak=([\d.eE+-]+).*?"
         r"fill=(\d+)/(\d+) underruns=(\d+)"
+        r"(?: underrun_frames=(\d+))?(?: repeated_grains=(\d+))?"
+        r"(?: last_repeat_ns=(\d+))?(?: t_ns=(\d+))?"
     )
     host_re = re.compile(
         r"\[AudioOut\] host: running=(\d+) render_calls=(\d+) render_frames=(\d+) "
         r"mix_rms=([\d.eE+-]+) mix_peak=([\d.eE+-]+) dump_frames=(\d+)"
+        r"(?: dump_dropped_frames=(\d+))?"
     )
     pacing_re = re.compile(
         r"\[AudioOut\] pacing port (\d+): intervals=(\d+) avg_ms=([\d.eE+-]+) "
         r"max_ms=([\d.eE+-]+) planned_wait_avg_ms=([\d.eE+-]+) queue_min=(\d+) "
         r"adjust_us=([\-\d.eE+]+) resets=(\d+)"
+        r"(?: repeated_grains=(\d+))?(?: mode=([^\s]+))?(?: t_ns=(\d+))?"
     )
     ports = []
     for match in port_re.finditer(text):
@@ -155,6 +159,10 @@ def parse_audioout_log(text: str) -> dict[str, object]:
             "input_rms": float(g[7]), "input_peak": float(g[8]),
             "ring_fill_frames": int(g[9]), "ring_capacity_frames": int(g[10]),
             "underruns": int(g[11]),
+            "underrun_frames": int(g[12]) if g[12] is not None else None,
+            "repeated_grains": int(g[13]) if g[13] is not None else None,
+            "last_repeat_ns": int(g[14]) if g[14] is not None else None,
+            "timestamp_ns": int(g[15]) if g[15] is not None else None,
         })
     hosts = []
     for match in host_re.finditer(text):
@@ -163,6 +171,7 @@ def parse_audioout_log(text: str) -> dict[str, object]:
             "running": bool(int(g[0])), "render_calls": int(g[1]),
             "render_frames": int(g[2]), "mix_rms": float(g[3]),
             "mix_peak": float(g[4]), "dump_frames": int(g[5]),
+            "dump_dropped_frames": int(g[6]) if g[6] is not None else None,
         })
     pacing = []
     for match in pacing_re.finditer(text):
@@ -172,7 +181,29 @@ def parse_audioout_log(text: str) -> dict[str, object]:
             "maximum_interval_ms": float(g[3]), "planned_wait_average_ms": float(g[4]),
             "minimum_queue_frames": int(g[5]), "adjustment_us": float(g[6]),
             "clock_resets": int(g[7]),
+            "repeated_grains": int(g[8]) if g[8] is not None else None,
+            "mode": g[9], "timestamp_ns": int(g[10]) if g[10] is not None else None,
         })
+    previous_ports = {}
+    for port in ports:
+        previous = previous_ports.get(port["port"])
+        if previous is None:
+            port["underruns_delta"] = None
+            port["underrun_frames_delta"] = None
+            port["repeated_grains_delta"] = None
+        else:
+            port["underruns_delta"] = port["underruns"] - previous["underruns"]
+            port["underrun_frames_delta"] = (
+                port["underrun_frames"] - previous["underrun_frames"]
+                if port["underrun_frames"] is not None and previous["underrun_frames"] is not None
+                else None
+            )
+            port["repeated_grains_delta"] = (
+                port["repeated_grains"] - previous["repeated_grains"]
+                if port["repeated_grains"] is not None and previous["repeated_grains"] is not None
+                else None
+            )
+        previous_ports[port["port"]] = port
     return {
         "port_observation_count": len(ports),
         "latest_port_observations": ports[-25:],

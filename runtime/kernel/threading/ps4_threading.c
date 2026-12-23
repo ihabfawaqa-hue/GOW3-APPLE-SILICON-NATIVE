@@ -216,6 +216,14 @@ static void guest_worker_apply_qos(const char *name) {
 // USER_INTERACTIVE oversubscribe the four performance cores of an M2; e.g.
 // PS4_THREAD_QOS="brbDriver=default" moves the audio mixer off them.
 static void guest_thread_apply_qos_rules(const char *name) {
+  // Keep the polling audio mixer and Fios I/O workers off the inherited USER_INTERACTIVE class.
+  // PS4_THREAD_QOS rules below run afterward and can override these defaults by prefix.
+  if (strncmp(name, "brbDriver", sizeof("brbDriver") - 1) == 0 ||
+      strncmp(name, "SceFios", sizeof("SceFios") - 1) == 0) {
+    const int err = pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+    fprintf(stderr, "[ps4-thread] '%s': default QoS -> default%s\n", name,
+            err ? " (failed)" : "");
+  }
   const char *rules = getenv("PS4_THREAD_QOS");
   if (!rules || !rules[0]) return;
   char buf[256];

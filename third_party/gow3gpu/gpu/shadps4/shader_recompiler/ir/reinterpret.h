@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <cstdlib>
+
 #include "shader_recompiler/ir/ir_emitter.h"
 #include "video_core/amdgpu/pixel_format.h"
 
@@ -23,6 +25,15 @@ inline Value ApplySwizzle(IREmitter& ir, const Value& vector, const AmdGpu::Comp
 
 /// Converts gamma corrected value to linear space
 inline F32 ApplyGammaToLinear(IREmitter& ir, const F32& c) {
+    static const bool exact_degamma = [] {
+        const char* value = std::getenv("GOW3_EXACT_SRGB_DEGAMMA");
+        return value && value[0] == '1';
+    }();
+    if (!exact_degamma) {
+        const F32 cubic = ir.FPFma(c, ir.Imm32(0.305306011f), ir.Imm32(0.682171111f));
+        const F32 curved = ir.FPFma(c, cubic, ir.Imm32(0.012522878f));
+        return ir.FPMul(c, curved);
+    }
     const F32 a =
         ir.FPPow(ir.FPMul(ir.FPAdd(c, ir.Imm32(0.055f)), ir.Imm32(1.0f / 1.055f)), ir.Imm32(2.4f));
     const F32 b = ir.FPMul(c, ir.Imm32(1.0f / 12.92f));

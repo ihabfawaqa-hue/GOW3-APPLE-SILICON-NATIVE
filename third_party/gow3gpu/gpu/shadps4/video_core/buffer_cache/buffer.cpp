@@ -52,9 +52,27 @@ static StreamPlacement StreamMemory() {
     return placement;
 }
 
+/// On Apple Silicon, device-local buffers share physical memory with the host. Keep a staging
+/// fallback for other machines and for local A/B runs that set GOW3_UMA_DIRECT_ARENA=0.
+static bool UmaDirectArena() {
+#if defined(__APPLE__)
+    static const bool enabled = [] {
+        const char* value = std::getenv("GOW3_UMA_DIRECT_ARENA");
+        return !value || value[0] != '0';
+    }();
+    return enabled;
+#else
+    return false;
+#endif
+}
+
 [[nodiscard]] VkMemoryPropertyFlags MemoryUsagePreferredVmaFlags(MemoryType type) {
     if (type == MemoryType::Stream && StreamMemory() == StreamPlacement::Cached) {
         return VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    }
+    if (type == MemoryType::DeviceLocal && UmaDirectArena()) {
+        return VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+               VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     }
     return type != MemoryType::DeviceLocal ? VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
                                            : VkMemoryPropertyFlagBits{};
@@ -72,6 +90,11 @@ static StreamPlacement StreamMemory() {
     case MemoryType::HostCached:
         return VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
     case MemoryType::DeviceLocal:
+        if (UmaDirectArena()) {
+            return VMA_ALLOCATION_CREATE_MAPPED_BIT |
+                   VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT;
+        }
+        return {};
     default:
         return {};
     }
@@ -181,7 +204,7 @@ Buffer::Buffer(const Vulkan::Instance& instance, VAddr cpu_addr_, u64 size_bytes
     }
 }
 
-void Buffer::Flush(u64 offset, u64 size) {
+void Buffer::Flush(u64 offset, u64 size) const {
     if (mapped_data.empty() || is_coherent) {
         return;
     }

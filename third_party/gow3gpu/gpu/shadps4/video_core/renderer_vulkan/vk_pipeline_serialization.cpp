@@ -32,12 +32,16 @@
 
 namespace Serialization {
 /* You should increment versions below once corresponding serialization scheme is changed. */
-// gow3: 10 = fast shader math on KosmicKrisp (no SignedZeroInfNanPreserve, pixel shaders
-// without NoContraction); 9 = GOW3_PRECISE_SHADER_MATH=1 (the earlier emission). Switching
-// recompiles instead of reusing the other mode's SPIR-V.
+// gow3: 11/12 = polynomial/exact sRGB degamma with default shader math; 13/14 = the same
+// choices with GOW3_PRECISE_SHADER_MATH=1. Versions 9/10 used the earlier exact-degamma IR.
+// Switching recompiles instead of reusing SPIR-V produced by another shader emission mode.
 static const u32 ShaderBinaryVersion = [] {
-    const char* value = std::getenv("GOW3_PRECISE_SHADER_MATH");
-    return value && value[0] == '1' ? 9u : 10u;
+    const char* precise = std::getenv("GOW3_PRECISE_SHADER_MATH");
+    const char* exact = std::getenv("GOW3_EXACT_SRGB_DEGAMMA");
+    const bool use_precise_math = precise && precise[0] == '1';
+    const bool use_exact_degamma = exact && exact[0] == '1';
+    return use_precise_math ? (use_exact_degamma ? 14u : 13u)
+                            : (use_exact_degamma ? 12u : 11u);
 }();
 static constexpr u32 ShaderMetaVersion = 8u; // gow3: ARM64 flattened user-data read metadata
 static constexpr u32 PipelineKeyVersion = 6u; // gow3: ARM64 flattened user-data read metadata

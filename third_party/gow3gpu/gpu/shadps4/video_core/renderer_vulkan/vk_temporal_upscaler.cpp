@@ -228,11 +228,13 @@ TemporalUpscaler::~TemporalUpscaler() {
 
 bool TemporalUpscaler::Active() const {
     // Toggle 1 << 24 switches it off at run time (A/B); history restarts after.
+    const auto& s = Gow3Settings::Get();
+    const int up = s.upscaler.load(std::memory_order_relaxed);
     return enabled && !failed &&
-           (Gow3Settings::Get().upscaler == Gow3Settings::UpscalerFsr3 ||
-            Gow3Settings::IsFsr4(Gow3Settings::Get().upscaler) ||
-            Gow3Settings::Get().upscaler == Gow3Settings::UpscalerTaa ||
-            Gow3Settings::Get().upscaler == Gow3Settings::UpscalerDlss) &&
+           (up == Gow3Settings::UpscalerFsr3 ||
+            Gow3Settings::IsFsr4(up) ||
+            up == Gow3Settings::UpscalerTaa ||
+            up == Gow3Settings::UpscalerDlss) &&
            !Gow3Toggle::Disabled(1u << 24);
 }
 

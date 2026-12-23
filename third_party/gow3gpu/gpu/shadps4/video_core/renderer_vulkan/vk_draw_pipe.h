@@ -115,7 +115,8 @@ public:
             if (spins < 4096) {
                 Common::CpuRelax();
             } else {
-                std::this_thread::yield();
+                const u64 seen = consumed.load(std::memory_order_acquire);
+                if (seen != head) WaitForConsumer(seen);
             }
         }
         const u64 waited = Common::MonotonicNanoseconds() - start;
@@ -152,9 +153,27 @@ private:
     }
 
     void WaitForSpace(u64 at, u64 size) {
+        u32 spins = 0;
         while (at + size - consumed.load(std::memory_order_acquire) > Capacity) {
-            Common::CpuRelax();
+            if (++spins < 4096) {
+                Common::CpuRelax();
+            } else {
+                const u64 seen = consumed.load(std::memory_order_acquire);
+                if (at + size - seen > Capacity) WaitForConsumer(seen);
+            }
         }
+    }
+
+    void WaitForConsumer(u64 seen) {
+        producer_waiting.store(true, std::memory_order_seq_cst);
+        if (consumed.load(std::memory_order_seq_cst) == seen)
+            consumed.wait(seen, std::memory_order_seq_cst);
+        producer_waiting.store(false, std::memory_order_seq_cst);
+    }
+
+    void PublishConsumed(u64 at) {
+        consumed.store(at, std::memory_order_seq_cst);
+        if (producer_waiting.load(std::memory_order_seq_cst)) consumed.notify_one();
     }
 
     void Run(std::stop_token stop) {
@@ -197,7 +216,7 @@ private:
             const auto* header = reinterpret_cast<const Header*>(ring.get() + at % Capacity);
             if (header->size == 0) {
                 at += Capacity - at % Capacity;
-                consumed.store(at, std::memory_order_release);
+                PublishConsumed(at);
                 continue;
             }
             const u64 start = Common::MonotonicNanoseconds();
@@ -205,7 +224,7 @@ private:
             busy_time_ns.fetch_add(Common::MonotonicNanoseconds() - start,
                                    std::memory_order_relaxed);
             at += header->size;
-            consumed.store(at, std::memory_order_release);
+            PublishConsumed(at);
         }
     }
 
@@ -217,6 +236,7 @@ private:
     u32 pending_size = 0;
     alignas(64) std::atomic<u64> published{0};
     alignas(64) std::atomic<u64> consumed{0};
+    std::atomic<bool> producer_waiting{false};
     alignas(64) std::atomic<u32> wake{0};
     std::atomic<bool> sleeping{false};
     std::atomic<u32> stage_b_tid{0};

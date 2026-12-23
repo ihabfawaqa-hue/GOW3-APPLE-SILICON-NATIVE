@@ -88,12 +88,27 @@ int32_t sceKernelGetCpumode(void) {
 }
 
 // PS4 Pro (Neo) mode: 4K checkerboard targets and Neo-only shaders. Comes from the startup
-// settings (on by default; PS4_PRO=0|1 overrides; the older PS4_NEO_MODE=0|1 still works).
+// settings (PS4_PRO=0|1 or PS4_NEO_MODE=0|1 overrides; when running under the gow3gpu-vulkan
+// backend, defaults to 0 / base PS4 so guest and Liverpool GPU core agree on console mode).
 static int ps4_neo_mode(void) {
     static int mode = -1;
     if (mode < 0) {
         const char *e = getenv("PS4_NEO_MODE");
-        mode = (e && *e) ? (e[0] == '1') : (ps4_host_setting_pro_mode() != 0);
+        if (e && *e) {
+            mode = (e[0] == '1');
+        } else {
+            const char *pro = getenv("PS4_PRO");
+            if (pro && *pro) {
+                mode = (pro[0] == '1');
+            } else {
+                const char *backend = getenv("PS4_GOW3GPU_BACKEND");
+                if (backend && strcmp(backend, "gow3gpu-vulkan") == 0) {
+                    mode = 0;
+                } else {
+                    mode = (ps4_host_setting_pro_mode() != 0);
+                }
+            }
+        }
     }
     return mode;
 }

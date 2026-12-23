@@ -669,13 +669,47 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
     boost::container::small_vector<vk::BufferCopy, 4> copies;
     size_t total_size_bytes{};
     const Buffer* src_buffer{};
-    memory_tracker->ForEachUploadRange(
-        device_addr, size, is_written,
-        [&](u64 addr, u64 size) {
-            copies.emplace_back(total_size_bytes, addr, size);
-            total_size_bytes += size;
-        },
-        [&] { src_buffer = UploadCopies(arena, copies, total_size_bytes); });
+    const u64 arena_offset = device_addr >= arena->cpu_addr ? device_addr - arena->cpu_addr
+                                                           : std::numeric_limits<u64>::max();
+    const bool direct_mapped = !is_written && size != 0 && !arena->mapped_data.empty() &&
+                               arena_offset <= arena->mapped_data.size() &&
+                               size <= arena->mapped_data.size() - arena_offset &&
+                               !runtime.IsBufferAccessed(arena, arena_offset, size, true);
+    if (direct_mapped) {
+        struct DirectUpload {
+            VAddr address;
+            u64 offset;
+            u64 size;
+        };
+        boost::container::small_vector<DirectUpload, 4> direct_uploads;
+        memory_tracker->ForEachUploadRange(
+            device_addr, size, false,
+            [&](u64 addr, u64 copy_size) {
+                const u64 offset = addr - arena->cpu_addr;
+                direct_uploads.push_back({addr, offset, copy_size});
+            },
+            [&] {
+                for (const auto& upload : direct_uploads) {
+                    texture_cache.ResolveReadbacks(upload.address, upload.size, true,
+                                                   ReadbackSource::BufferUpload);
+                    memory->CopySparseMemory(upload.address,
+                                             arena->mapped_data.data() + upload.offset,
+                                             upload.size);
+                    arena->Flush(upload.offset, upload.size);
+                    total_size_bytes += upload.size;
+                }
+                Gow3Stats::buffer_upload_bytes.fetch_add(total_size_bytes,
+                                                         std::memory_order_relaxed);
+            });
+    } else {
+        memory_tracker->ForEachUploadRange(
+            device_addr, size, is_written,
+            [&](u64 addr, u64 copy_size) {
+                copies.emplace_back(total_size_bytes, addr, copy_size);
+                total_size_bytes += copy_size;
+            },
+            [&] { src_buffer = UploadCopies(arena, copies, total_size_bytes); });
+    }
 
     if (src_buffer) {
         runtime.CopyBuffer(src_buffer, arena, copies);

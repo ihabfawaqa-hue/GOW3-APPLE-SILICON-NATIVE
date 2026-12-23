@@ -62,24 +62,48 @@ class AudioMetricsTests(unittest.TestCase):
             "in_rms=0.12500 in_peak=0.50000 vol=[1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00] "
             "fill=256/1024 underruns=2",
             "[AudioOut] host: running=1 render_calls=20 render_frames=9600 "
-            "mix_rms=0.06250 mix_peak=0.25000 dump_frames=9600",
+            "mix_rms=0.06250 mix_peak=0.25000 dump_frames=9600 dump_dropped_frames=512",
         ])
         metrics = parse_audioout_log(logs)
         self.assertEqual(metrics["latest_port_observations"][0]["nonzero_buffers"], 8)
         self.assertEqual(metrics["latest_port_observations"][0]["underruns"], 2)
         self.assertTrue(metrics["latest_host_observation"]["running"])
         self.assertEqual(metrics["latest_host_observation"]["render_frames"], 9600)
+        self.assertEqual(metrics["latest_host_observation"]["dump_dropped_frames"], 512)
+
+    def test_audioout_logs_align_underruns_and_repeated_grains_to_monotonic_time(self):
+        base = (
+            "[AudioOut] port 1 type=0 fmt=7 ch=8 len=256: outputs={outputs} nonzero_bufs=8 "
+            "in_rms=0.12500 in_peak=0.50000 vol=[1.00 1.00 1.00 1.00 1.00 1.00 1.00 1.00] "
+            "fill=256/1024 underruns={underruns} underrun_frames={frames} "
+            "repeated_grains={repeated} last_repeat_ns={last_repeat} t_ns={timestamp}"
+        )
+        logs = "\n".join([
+            base.format(outputs=10, underruns=2, frames=512, repeated=4, last_repeat=900, timestamp=1000),
+            base.format(outputs=20, underruns=3, frames=768, repeated=7, last_repeat=1900, timestamp=2000),
+        ])
+        observations = parse_audioout_log(logs)["latest_port_observations"]
+        latest = observations[-1]
+        self.assertEqual(latest["timestamp_ns"], 2000)
+        self.assertEqual(latest["underruns_delta"], 1)
+        self.assertEqual(latest["underrun_frames_delta"], 256)
+        self.assertEqual(latest["repeated_grains_delta"], 3)
+        self.assertEqual(latest["last_repeat_ns"], 1900)
 
     def test_audioout_pacing_logs_report_cadence_and_queue_steering(self):
         logs = (
             "[AudioOut] pacing port 1: intervals=376 avg_ms=5.333 max_ms=7.200 "
-            "planned_wait_avg_ms=4.500 queue_min=768 adjust_us=0.0 resets=1"
+            "planned_wait_avg_ms=4.500 queue_min=768 adjust_us=0.0 resets=1 "
+            "repeated_grains=4 mode=device t_ns=2000"
         )
         pacing = parse_audioout_log(logs)["latest_pacing_observations"][0]
         self.assertEqual(pacing["intervals"], 376)
         self.assertEqual(pacing["average_interval_ms"], 5.333)
         self.assertEqual(pacing["minimum_queue_frames"], 768)
         self.assertEqual(pacing["clock_resets"], 1)
+        self.assertEqual(pacing["repeated_grains"], 4)
+        self.assertEqual(pacing["mode"], "device")
+        self.assertEqual(pacing["timestamp_ns"], 2000)
 
     def test_ajm_decode_metrics_separate_decoder_output_from_host_audio(self):
         line = (
